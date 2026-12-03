@@ -792,10 +792,10 @@ aria-query@^4.2.2:
     "@babel/runtime" "^7.10.2"
     "@babel/runtime-corejs3" "^7.10.2"
 
-aribb24.js@2.0.34:
-  version "2.0.34"
-  resolved "https://registry.yarnpkg.com/aribb24.js/-/aribb24.js-2.0.34.tgz#a7c5701050b72c4113779c475a4c9cbad3c48ff4"
-  integrity sha512-ct2DrucAG53i0hDpbid5xPIJwzN6EbgNvr6LENURkBiKLeJouRwZS9AkmXlRv5tTNU6wzK59dMtzaF2HimeGYA==
+aribb24.js@2.0.35:
+  version "2.0.35"
+  resolved "https://registry.yarnpkg.com/aribb24.js/-/aribb24.js-2.0.35.tgz#e495753a58827fa7d54270363850d07929a220d0"
+  integrity sha512-OGflkryrEYBLShx8VgLcc6J1RPvxRgLKPCn1aMuPA7rjD3rKgNA/96fbfH2y1ZqqM4IvWnxni0hzb28aO8GUMQ==
 
 array-buffer-byte-length@^1.0.1, array-buffer-byte-length@^1.0.2:
   version "1.0.2"
