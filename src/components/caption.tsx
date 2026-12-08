@@ -352,7 +352,7 @@ const Caption: React.FC<Props> = ({
                 t => t !== timer
               )
               show(at)
-            }, (placement.base + at - now) * 1000)
+            }, Math.min(Math.max((placement.base + at - now) * 1000, 0), 0x7fffffff))
             ttmlTimersRef.current.push(timer)
           }
         } catch (e) {
@@ -382,6 +382,9 @@ const Caption: React.FC<Props> = ({
     // 張り直す。自動再生などで登録と再生開始が競合してもコールバックが確実に
     // セットされるようにする(字幕トグルを OFF→ON しないと出ない事象の対策)。
     wasmModule.setCaptionCallback(captionCallback)
+    return () => {
+      wasmModule.setCaptionCallback(null)
+    }
   }, [wasmModule, captionCallback, service])
 
   useEffect(() => {
@@ -389,6 +392,15 @@ const Caption: React.FC<Props> = ({
     serviceRef.current = service
     b24Ref.current?.caption.destroy()
     b24Ref.current = null
+    // TTML 同期状態もリセットする。直近 TTML キャッシュも破棄し、切替後に
+    // OFF→ON しても前番組(4K)の字幕が復活しないようにする。Canvas 未取得時
+    // でもタイマーや外字マップが残留しないよう先にクリアする。
+    for (const t of ttmlTimersRef.current) clearTimeout(t)
+    ttmlTimersRef.current = []
+    ttmlClockRef.current = initialTtmlClock()
+    ttmlShownIdRef.current = -1
+    shownTtmlRef.current = null
+    glyphMapRef.current.clear()
     // 番組切替(service 変化)に加え、resetToken 変化(ローカルファイル切替など
     // service が変わらない再生の開始)でも字幕をクリアする。service 未定義でも
     // クリアが必要なので早期 return しない。
@@ -397,14 +409,6 @@ const Caption: React.FC<Props> = ({
     const context = canvas.getContext('2d')
     if (!context) return
     context.clearRect(0, 0, canvas.width, canvas.height)
-    // TTML 同期状態もリセットする。直近 TTML キャッシュも破棄し、切替後に
-    // OFF→ON しても前番組(4K)の字幕が復活しないようにする。
-    for (const t of ttmlTimersRef.current) clearTimeout(t)
-    ttmlTimersRef.current = []
-    ttmlClockRef.current = initialTtmlClock()
-    ttmlShownIdRef.current = -1
-    shownTtmlRef.current = null
-    glyphMapRef.current.clear()
   }, [canvasRef, service, resetToken, wasmModule])
 
   // アンマウント時にも遅延描画を残さない。
