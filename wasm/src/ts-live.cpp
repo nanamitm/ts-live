@@ -29,6 +29,9 @@ extern "C" {
 
 // utility
 std::string getExceptionMsg(intptr_t ptr) {
+  if (ptr == 0) {
+    return std::string("unknown exception");
+  }
   auto e = reinterpret_cast<std::exception *>(ptr);
   return std::string(e->what());
 }
