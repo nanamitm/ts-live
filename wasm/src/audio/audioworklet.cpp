@@ -20,8 +20,10 @@ void feedAudioData(float *buffer0, float *buffer1, int samples) {
       Module['myAudio']['ctx'].resume()
     }
     if (Module && Module['myAudio'] && Module['myAudio']['node']) {
-      const buffer0 = HEAPF32.slice($0>>2, ($0>>2) + $2);
-      const buffer1 = HEAPF32.slice($1>>2, ($1>>2) + $2);
+      const p0 = $0 >>> 2;
+      const p1 = $1 >>> 2;
+      const buffer0 = HEAPF32.slice(p0, p0 + $2);
+      const buffer1 = HEAPF32.slice(p1, p1 + $2);
       Module['myAudio']['node'].port.postMessage({
         type: 'feed',
         buffer0: buffer0,
