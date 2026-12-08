@@ -72,7 +72,7 @@ fn filter_(cur_prefs3: f32, cur_prefs: f32, cur_mrefs: f32, cur_mrefs3: f32,
   if (abs(c - e) > temporal_diff0) {
     interpol = coef_hf[0] * (prev2_0 + next2_0) -
                coef_hf[1] * (prev2_mrefs2 + next2_mrefs2 + prev2_prefs2 + next2_prefs2) +
-               coef_hf[2] * (prev2_mrefs4 + next2_mrefs4 + prev2_prefs4 + next2_mrefs4) +
+               coef_hf[2] * (prev2_mrefs4 + next2_mrefs4 + prev2_prefs4 + next2_prefs4) +
                coef_lf[0] * (c + e) - coef_lf[1] * (cur_mrefs3 + cur_prefs3);
   } else {
     interpol = coef_sp[0] * (c + e) - coef_sp[1] * (cur_mrefs3 + cur_prefs3);
@@ -158,8 +158,8 @@ fn main(
 ) {
   let col = coord3[0];
   let row = coord3[1];
-  let u = (bwdif(currentU, prevU, nextU, col, row, textureDimensions(currentU)[1]) - 128.0 / 255.0) * (128.0 / (128.0 - 16.0));
-  let v = (bwdif(currentV, prevV, nextV, col, row, textureDimensions(currentV)[1]) - 128.0 / 255.0) * (128.0 / (128.0 - 16.0));
+  let u = (bwdif(currentU, prevU, nextU, col, row, textureDimensions(currentU)[1]) - 128.0 / 255.0) * (255.0 / (240.0 - 16.0));
+  let v = (bwdif(currentV, prevV, nextV, col, row, textureDimensions(currentV)[1]) - 128.0 / 255.0) * (255.0 / (240.0 - 16.0));
   let h = textureDimensions(currentY)[1];
   let y00 = (bwdif(currentY, prevY, nextY, 2 * col + 0, 2 * row + 0, h) - 16.0 / 255.0) * (255.0 / (235.0 - 16.0));
   let y01 = (bwdif(currentY, prevY, nextY, 2 * col + 0, 2 * row + 1, h) - 16.0 / 255.0) * (255.0 / (235.0 - 16.0));

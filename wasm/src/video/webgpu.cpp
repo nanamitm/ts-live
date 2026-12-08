@@ -37,6 +37,7 @@ struct WebGPUContext {
   // 代わりに、書き込む先を 1 枚ずつずらして、どれが prev/cur/next かを
   // バインドグループ側で表す (textureRotation が今 next にあたる添字)。
   int textureRotation = 0;
+  int validFrameCount = 0;
   WGPUTexture textureY[3] = {}, textureU[3] = {}, textureV[3] = {};
   WGPUTextureView viewY[3] = {}, viewU[3] = {}, viewV[3] = {};
   WGPUTexture frameTexture = nullptr;
@@ -69,16 +70,43 @@ static WGPUShaderModule createShader(const char *const code,
 // 変わるたびにリークする。
 static void releaseTextures() {
   for (int i = 0; i < 3; i++) {
-    wgpuTextureViewRelease(ctx.viewY[i]);
-    wgpuTextureViewRelease(ctx.viewU[i]);
-    wgpuTextureViewRelease(ctx.viewV[i]);
-    wgpuTextureRelease(ctx.textureY[i]);
-    wgpuTextureRelease(ctx.textureU[i]);
-    wgpuTextureRelease(ctx.textureV[i]);
+    if (ctx.viewY[i] != nullptr) {
+      wgpuTextureViewRelease(ctx.viewY[i]);
+      ctx.viewY[i] = nullptr;
+    }
+    if (ctx.viewU[i] != nullptr) {
+      wgpuTextureViewRelease(ctx.viewU[i]);
+      ctx.viewU[i] = nullptr;
+    }
+    if (ctx.viewV[i] != nullptr) {
+      wgpuTextureViewRelease(ctx.viewV[i]);
+      ctx.viewV[i] = nullptr;
+    }
+    if (ctx.textureY[i] != nullptr) {
+      wgpuTextureRelease(ctx.textureY[i]);
+      ctx.textureY[i] = nullptr;
+    }
+    if (ctx.textureU[i] != nullptr) {
+      wgpuTextureRelease(ctx.textureU[i]);
+      ctx.textureU[i] = nullptr;
+    }
+    if (ctx.textureV[i] != nullptr) {
+      wgpuTextureRelease(ctx.textureV[i]);
+      ctx.textureV[i] = nullptr;
+    }
   }
 
-  wgpuTextureViewRelease(ctx.frameView);
-  wgpuTextureRelease(ctx.frameTexture);
+  if (ctx.frameView != nullptr) {
+    wgpuTextureViewRelease(ctx.frameView);
+    ctx.frameView = nullptr;
+  }
+  if (ctx.frameTexture != nullptr) {
+    wgpuTextureRelease(ctx.frameTexture);
+    ctx.frameTexture = nullptr;
+  }
+  ctx.textureWidth = 0;
+  ctx.textureHeight = 0;
+  ctx.validFrameCount = 0;
 
   for (int i = 0; i < 3; i++) {
     if (ctx.filterBindGroup[i] != nullptr) {
@@ -103,8 +131,8 @@ static void createTextures(int width, int height) {
   size.depthOrArrayLayers = 1;
 
   WGPUExtent3D uvSize = {};
-  uvSize.width = width / 2;
-  uvSize.height = height / 2;
+  uvSize.width = (width + 1) / 2;
+  uvSize.height = (height + 1) / 2;
   uvSize.depthOrArrayLayers = 1;
 
   WGPUTextureDescriptor textureDesc = {};
@@ -193,6 +221,7 @@ static void createTextures(int width, int height) {
   ctx.bindGroup = wgpuDeviceCreateBindGroup(ctx.device, &bgDesc);
 
   ctx.textureRotation = 0;
+  ctx.validFrameCount = 0;
   ctx.textureWidth = width;
   ctx.textureHeight = height;
 }
@@ -359,6 +388,9 @@ static void createPipeline() {
 
   wgpuShaderModuleRelease(fragMod);
   wgpuShaderModuleRelease(vertMod);
+  wgpuShaderModuleRelease(passthruMod);
+  wgpuShaderModuleRelease(bwdifMod);
+  wgpuShaderModuleRelease(yadifMod);
 }
 
 // スワップチェーンを作り直す。emscripten の実装はここで canvas の
@@ -396,8 +428,16 @@ void resizeSwapChain(int width, int height) {
   createSwapChain(width, height);
 }
 
+void resetWebGpu() {
+  ctx.validFrameCount = 0;
+}
+
 void initWebGpu() {
   ctx.device = emscripten_webgpu_get_device();
+  if (ctx.device == nullptr) {
+    spdlog::error("emscripten_webgpu_get_device() returned nullptr");
+    return;
+  }
 
   ctx.queue = wgpuDeviceGetQueue(ctx.device);
 
@@ -413,6 +453,10 @@ void initWebGpu() {
   surfaceDesc.nextInChain = reinterpret_cast<WGPUChainedStruct *>(&canvasDesc);
 
   ctx.surface = wgpuInstanceCreateSurface(nullptr, &surfaceDesc);
+  if (ctx.surface == nullptr) {
+    spdlog::error("wgpuInstanceCreateSurface() returned nullptr");
+    return;
+  }
 
   createSwapChain(1920, 1080);
 
@@ -445,10 +489,20 @@ void drawWebGpu(AVFrame *frame, bool renderFlag, bool deinterlaceFlag,
 
 // フレームを prev/cur/next のリングへ取り込む。
 static void drawWebGpuUpload(AVFrame *frame) {
+  if (ctx.device == nullptr || ctx.queue == nullptr || frame == nullptr ||
+      frame->width <= 0 || frame->height <= 0 || frame->linesize[0] <= 0 ||
+      frame->linesize[1] <= 0 || frame->linesize[2] <= 0 ||
+      frame->data[0] == nullptr || frame->data[1] == nullptr ||
+      frame->data[2] == nullptr) {
+    return;
+  }
   if (frame->width != ctx.textureWidth || frame->height != ctx.textureHeight) {
     releaseTextures();
     createTextures(frame->width, frame->height);
   }
+
+  const uint32_t uvWidth = static_cast<uint32_t>((frame->width + 1) / 2);
+  const uint32_t uvHeight = static_cast<uint32_t>((frame->height + 1) / 2);
 
   WGPUExtent3D copySize = {
       .width = static_cast<uint32_t>(frame->width),
@@ -457,8 +511,8 @@ static void drawWebGpuUpload(AVFrame *frame) {
   };
 
   WGPUExtent3D copySizeuv = {
-      .width = static_cast<uint32_t>(frame->width / 2),
-      .height = static_cast<uint32_t>(frame->height / 2),
+      .width = uvWidth,
+      .height = uvHeight,
       .depthOrArrayLayers = 1,
   };
 
@@ -474,13 +528,13 @@ static void drawWebGpuUpload(AVFrame *frame) {
   WGPUTextureDataLayout textureDataLayoutU = {
       .offset = 0,
       .bytesPerRow = static_cast<uint32_t>(frame->linesize[1]),
-      .rowsPerImage = static_cast<uint32_t>(frame->height / 2),
+      .rowsPerImage = uvHeight,
   };
 
   WGPUTextureDataLayout textureDataLayoutV = {
       .offset = 0,
       .bytesPerRow = static_cast<uint32_t>(frame->linesize[2]),
-      .rowsPerImage = static_cast<uint32_t>(frame->height / 2),
+      .rowsPerImage = uvHeight,
   };
 
   WGPUOrigin3D origin = {};
@@ -491,31 +545,58 @@ static void drawWebGpuUpload(AVFrame *frame) {
       .aspect = WGPUTextureAspect::WGPUTextureAspect_All,
   };
 
+  auto uploadSlot = [&](int slot) {
+    copyTexture.texture = ctx.textureY[slot];
+    wgpuQueueWriteTexture(ctx.queue, &copyTexture, frame->data[0],
+                          static_cast<size_t>(frame->height) *
+                              static_cast<size_t>(frame->linesize[0]),
+                          &textureDataLayout, &copySize);
+
+    copyTexture.texture = ctx.textureU[slot];
+    wgpuQueueWriteTexture(ctx.queue, &copyTexture, frame->data[1],
+                          static_cast<size_t>(uvHeight) *
+                              static_cast<size_t>(frame->linesize[1]),
+                          &textureDataLayoutU, &copySizeuv);
+
+    copyTexture.texture = ctx.textureV[slot];
+    wgpuQueueWriteTexture(ctx.queue, &copyTexture, frame->data[2],
+                          static_cast<size_t>(uvHeight) *
+                              static_cast<size_t>(frame->linesize[2]),
+                          &textureDataLayoutV, &copySizeuv);
+  };
+
+  // 初回・解像度変更直後・ストリームリセット直後は 3 スロットすべてへ書き込む
+  // (未初期化ゼロテクスチャによる緑フラッシュや前ストリームの残留を防ぐ)。
+  if (ctx.validFrameCount == 0) {
+    ctx.textureRotation = 0;
+    for (int i = 0; i < 3; i++) {
+      uploadSlot(i);
+    }
+    ctx.validFrameCount = 1;
+    return;
+  }
+
   // 今回のフレームを next として書き込む。1 枚ずらすことで、前回の next が
   // cur に、前々回の next が prev になる。
   ctx.textureRotation = (ctx.textureRotation + 1) % 3;
-
-  copyTexture.texture = ctx.textureY[ctx.textureRotation];
-  wgpuQueueWriteTexture(ctx.queue, &copyTexture, frame->data[0],
-                        (size_t)frame->height * frame->linesize[0],
-                        &textureDataLayout, &copySize);
-
-  copyTexture.texture = ctx.textureU[ctx.textureRotation];
-  wgpuQueueWriteTexture(ctx.queue, &copyTexture, frame->data[1],
-                        (size_t)(frame->height / 2) * frame->linesize[1],
-                        &textureDataLayoutU, &copySizeuv);
-
-  copyTexture.texture = ctx.textureV[ctx.textureRotation];
-  wgpuQueueWriteTexture(ctx.queue, &copyTexture, frame->data[2],
-                        (size_t)(frame->height / 2) * frame->linesize[2],
-                        &textureDataLayoutV, &copySizeuv);
+  uploadSlot(ctx.textureRotation);
+  if (ctx.validFrameCount < 3) {
+    ctx.validFrameCount++;
+  }
 }
 
 // 取り込み済みのテクスチャから 1 枚描いて画面に出す。
 static void drawWebGpuRender(bool secondField, bool deinterlaceFlag,
                              bool bwdifFlag) {
+  if (ctx.device == nullptr || ctx.queue == nullptr ||
+      ctx.swapChain == nullptr || ctx.validFrameCount == 0) {
+    return;
+  }
   WGPUTextureView backBufView =
       wgpuSwapChainGetCurrentTextureView(ctx.swapChain); // create textureView
+  if (backBufView == nullptr) {
+    return;
+  }
 
   WGPURenderPassColorAttachment colorDesc = {};
   colorDesc.view = backBufView;
