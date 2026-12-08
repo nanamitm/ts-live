@@ -127,7 +127,7 @@ const Page: NextPage = () => {
 
   const [epgStationServer, setEpgStationServer] = usePersistedState<string>(
     'tsplayerEpgStationServer',
-    undefined
+    ''
   )
   const [epgStationOk, setEpgStationOk] = useState<boolean>(false)
   const [epgStationVersion, setEpgStationVersion] = useState<string>('unknown')
@@ -676,29 +676,39 @@ const Page: NextPage = () => {
   }, [])
 
   useEffect(() => {
-    if (!mirakurunServer) return
-    fetch(`${mirakurunServer}/api/version`)
+    if (!mirakurunServer) {
+      setMirakurunOk(false)
+      return
+    }
+    const ac = new AbortController()
+    fetch(`${mirakurunServer}/api/version`, { signal: ac.signal })
       .then(response => {
-        if (response.ok && response.body !== null) {
-          return response.json().then(({ current }) => {
-            setMirakurunOk(true)
-            setMirakurunVersion(current)
-          })
+        if (!response.ok || response.body === null) {
+          setMirakurunOk(false)
+          return
         }
+        return response.json().then(({ current }) => {
+          setMirakurunOk(true)
+          setMirakurunVersion(current)
+        })
       })
       .catch(e => {
+        if (e?.name === 'AbortError') return
         console.log(e)
         setMirakurunOk(false)
       })
+    return () => ac.abort()
   }, [mirakurunServer])
 
   useEffect(() => {
     if (!mirakurunServer || !mirakurunOk) {
       return
     }
-    fetch(`${mirakurunServer}/api/services?type=1`).then(response => {
-      if (response.ok && response.body !== null) {
-        response.json().then((retval: Array<Service>) => {
+    const ac = new AbortController()
+    fetch(`${mirakurunServer}/api/services?type=1`, { signal: ac.signal })
+      .then(response => {
+        if (!response.ok || response.body === null) return
+        return response.json().then((retval: Array<Service>) => {
           const registeredIdMap: { [key: string]: boolean } = {}
           setTvServices(
             retval
@@ -713,14 +723,23 @@ const Page: NextPage = () => {
               .filter(v => v) as Array<Service>
           )
         })
-      }
-    })
+      })
+      .catch(e => {
+        if (e?.name === 'AbortError') return
+        console.error('services fetch failed:', e)
+      })
+    return () => ac.abort()
   }, [mirakurunOk, mirakurunServer])
 
   // 起動時: URL ハッシュに stream URL があれば Mirakurun サーバーと対象
   // サービスを取り出して自動再生の準備をする。
   useEffect(() => {
-    const hash = decodeURIComponent(location.hash.replace(/^#/, ''))
+    let hash = ''
+    try {
+      hash = decodeURIComponent(location.hash.replace(/^#/, ''))
+    } catch {
+      return
+    }
     if (!hash) return
     const m = hash.match(/^(https?:\/\/[^/]+)\/api\/services\/(\d+)\/stream/)
     if (!m) return
@@ -747,13 +766,19 @@ const Page: NextPage = () => {
     if (!mirakurunServer || !mirakurunOk) {
       return
     }
-    fetch(`${mirakurunServer}/api/programs`).then(response => {
-      if (response.ok && response.body !== null) {
-        response.json().then((retVal: Array<Program>) => {
+    const ac = new AbortController()
+    fetch(`${mirakurunServer}/api/programs`, { signal: ac.signal })
+      .then(response => {
+        if (!response.ok || response.body === null) return
+        return response.json().then((retVal: Array<Program>) => {
           setPrograms(retVal)
         })
-      }
-    })
+      })
+      .catch(e => {
+        if (e?.name === 'AbortError') return
+        console.error('programs fetch failed:', e)
+      })
+    return () => ac.abort()
   }, [mirakurunOk, mirakurunServer])
 
   // 現在放送中の番組を選び、その番組が終わる時刻に一覧から取り除くタイマーを
@@ -777,6 +802,7 @@ const Page: NextPage = () => {
       }
     })
     if (current === undefined) {
+      setCurrentProgram(undefined)
       return null
     }
     setCurrentProgram(current)
@@ -802,44 +828,56 @@ const Page: NextPage = () => {
   }, [programs, activeService])
 
   useEffect(() => {
-    if (!epgStationServer) return
-    fetch(`${epgStationServer}/api/version`)
+    if (!epgStationServer) {
+      setEpgStationOk(false)
+      return
+    }
+    const ac = new AbortController()
+    fetch(`${epgStationServer}/api/version`, { signal: ac.signal })
       .then(response => {
-        if (response.ok && response.body !== null) {
-          return response.json().then(({ version }) => {
-            setEpgStationOk(true)
-            setEpgStationVersion(version)
-          })
+        if (!response.ok || response.body === null) {
+          setEpgStationOk(false)
+          return
         }
+        return response.json().then(({ version }) => {
+          setEpgStationOk(true)
+          setEpgStationVersion(version)
+        })
       })
       .catch(e => {
+        if (e?.name === 'AbortError') return
         console.log(e)
         setEpgStationOk(false)
       })
+    return () => ac.abort()
   }, [epgStationServer])
 
   useEffect(() => {
     if (!epgStationServer || !epgStationOk) return
-    fetch(`${epgStationServer}/api/recorded?isHalfWidth=false&offset=0&limit=30`)
+    const ac = new AbortController()
+    fetch(`${epgStationServer}/api/recorded?isHalfWidth=false&offset=0&limit=30`, {
+      signal: ac.signal,
+    })
       .then(response => {
-        if (response.ok && response.body !== null) {
-          return response.json().then(ret => {
-            const recordedFileList: Array<EpgRecordedFile> = []
-            ret.records?.forEach((v: any) => {
-              v.videoFiles.forEach((r: any) => {
-                if (r.type === 'ts') {
-                  recordedFileList.push({ filename: v.name, id: r.id })
-                }
-              })
+        if (!response.ok || response.body === null) return
+        return response.json().then(ret => {
+          const recordedFileList: Array<EpgRecordedFile> = []
+          ret.records?.forEach((v: any) => {
+            v.videoFiles.forEach((r: any) => {
+              if (r.type === 'ts') {
+                recordedFileList.push({ filename: v.name, id: r.id })
+              }
             })
-            setEpgRecordedFiles(recordedFileList)
           })
-        }
+          setEpgRecordedFiles(recordedFileList)
+        })
       })
       .catch(e => {
+        if (e?.name === 'AbortError') return
         console.log(e)
         setEpgRecordedFiles([])
       })
+    return () => ac.abort()
   }, [epgStationServer, epgStationOk])
 
   useEffect(() => {
@@ -1406,6 +1444,12 @@ const Page: NextPage = () => {
     ' ',
     ev => {
       if (playMode !== 'localfile' || !lastLocalFileRef.current) return
+      if (
+        ev.target instanceof HTMLElement &&
+        ev.target.closest('input, textarea, select, button, [contenteditable="true"]')
+      ) {
+        return
+      }
       ev.preventDefault()
       setPlaybackPaused(!localPaused)
     },
@@ -1493,7 +1537,7 @@ const Page: NextPage = () => {
         onClose={() => {
           // Mirakurun 接続時に加え、ローカルファイル再生中も背景クリック/Escape で
           // 閉じられるようにする(未接続だと閉じられず操作不能になる不具合の対策)。
-          if (mirakurunOk || localFileName) {
+          if (mirakurunOk || epgStationOk || localFileName) {
             setTouched(true)
             setDrawer(false)
           }
@@ -1565,7 +1609,10 @@ const Page: NextPage = () => {
                   if (ev.target.value !== null && typeof ev.target.value === 'number') {
                     const id = ev.target.value
                     const active = tvServices.find(v => v.id === id)
-                    if (active) setActiveService(active)
+                    if (active) {
+                      setActiveService(active)
+                      setPlayMode('live')
+                    }
                     setTouched(true)
                   }
                   setDrawer(false)
@@ -1754,7 +1801,7 @@ const Page: NextPage = () => {
                   onChange={ev => {
                     setEpgStationServer(ev.target.value)
                   }}
-                  value={epgStationServer}
+                  value={epgStationServer ?? ''}
                 ></TextField>
                 <div>
                   {epgStationOk
@@ -2007,7 +2054,7 @@ const Page: NextPage = () => {
         ></canvas>
         <div hidden={!showCaption}>
           <Caption
-            service={activeService}
+            service={playMode === 'live' ? activeService : undefined}
             wasmModule={wasmMod!}
             canvasRef={captionCanvasRef}
             width={1920}
