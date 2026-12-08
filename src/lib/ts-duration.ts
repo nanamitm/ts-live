@@ -40,7 +40,7 @@ export const readTsDuration = (
   module: InputModule & Pick<WasmModule, 'probeTsDuration'>,
   isAborted: () => boolean = () => false
 ): Promise<number> =>
-  readDuration(file, module, module.probeTsDuration, [4, 16, 32], isAborted)
+  readDuration(file, module, module.probeTsDuration.bind(module), [4, 16, 32], isAborted)
 
 // mmts-dsfilter と同じく末尾 20MB から最後の映像 PTS を探す。
 export const readTlvDuration = (
@@ -48,4 +48,4 @@ export const readTlvDuration = (
   module: InputModule & Pick<WasmModule, 'probeTlvDuration'>,
   isAborted: () => boolean = () => false
 ): Promise<number> =>
-  readDuration(file, module, module.probeTlvDuration, [20], isAborted)
+  readDuration(file, module, module.probeTlvDuration.bind(module), [20], isAborted)

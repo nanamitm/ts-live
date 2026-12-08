@@ -28,10 +28,15 @@ test('出力はバッファ境界をまたいでも連続している', () => {
     rendered.push(...left)
   }
 
-  const played = rendered.filter(v => v !== 0)
+  // 先頭と末尾の無音のみ除外し、再生途中に無音(0)が混入していないことも検証する
+  const played = rendered.slice(0, total)
   assert.deepEqual(
     played,
     Array.from({ length: total }, (_, i) => i + 1)
+  )
+  assert.ok(
+    rendered.slice(total).every(v => v === 0),
+    '再生終了後の余白は無音であるべき'
   )
 })
 
