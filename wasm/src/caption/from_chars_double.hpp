@@ -16,12 +16,25 @@ namespace std {
 
 inline from_chars_result from_chars(const char *first, const char *last,
                                     double &value,
-                                    chars_format = chars_format::general) {
+                                    chars_format fmt = chars_format::general) {
   // from_chars は先頭の空白も '+' も受け付けない。strtod はどちらも読むので
   // 先に弾く。
   if (first == last || *first == '+' || *first == ' ' || *first == '\t' ||
       *first == '\n' || *first == '\r' || *first == '\f' || *first == '\v') {
     return {first, errc::invalid_argument};
+  }
+  // chars_format::hex 以外では 0x/0X プレフィックスを 16 進浮動小数点として
+  // 解釈してはならない(仕様上 '0' のみを消費し 'x'/'X' で止まる)。
+  if (fmt != chars_format::hex) {
+    const char *p = first;
+    const bool negative = (*p == '-');
+    if (negative) {
+      ++p;
+    }
+    if (last - p >= 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+      value = negative ? -0.0 : 0.0;
+      return {p + 1, errc{}};
+    }
   }
   // strtod は NUL 終端を要るので、範囲を文字列に写してから読む。
   const string text(first, last);
