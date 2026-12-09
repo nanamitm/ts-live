@@ -1981,7 +1981,8 @@ void decoderThreadFunc(uint64_t resetSeq) {
             changed = true;
           }
         }
-        if (changed && ppacket->size > 0 && hasCaptionCallback.load(std::memory_order_relaxed)) {
+        if (changed && ppacket->size > 0 &&
+            hasCaptionCallback.load(std::memory_order_relaxed)) {
           std::vector<uint8_t> buffer(ppacket->data,
                                       ppacket->data + ppacket->size);
           std::lock_guard<std::mutex> lock(captionDataMtx);
@@ -2004,7 +2005,8 @@ void decoderThreadFunc(uint64_t resetSeq) {
           spdlog::debug("CaptionPacket received. size: {} data: [{}]",
                         ppacket->size, str);
         }
-        if (ppacket->size > 0 && hasCaptionCallback.load(std::memory_order_relaxed)) {
+        if (ppacket->size > 0 &&
+            hasCaptionCallback.load(std::memory_order_relaxed)) {
           std::vector<uint8_t> buffer(ppacket->data,
                                       ppacket->data + ppacket->size);
           {
