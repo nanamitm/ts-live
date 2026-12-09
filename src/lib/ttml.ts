@@ -52,9 +52,16 @@ export type TtmlParagraph = TtmlTiming & {
 }
 
 export type TtmlDocument = TtmlTiming & {
-  error?: string
+  error?: undefined
   paragraphs: TtmlParagraph[]
 }
+
+export type TtmlParseResult =
+  | TtmlDocument
+  | {
+      error: string
+      paragraphs?: undefined
+    }
 
 // ARIB STD-B60 の TMD。
 export const TMD_REFERENCE_START_TIME = 0b0010
@@ -177,7 +184,7 @@ export const placeTtml = (
     base === null ||
     streamChanged ||
     first + ROLLBACK_TOLERANCE < clock.lastBegin ||
-    base + first - now > TTML_MAX_LEAD
+    Math.abs(base + first - now) > TTML_MAX_LEAD
   ) {
     base = now - first
   }
@@ -303,7 +310,8 @@ const ttmlLines = (spans: TtmlSpan[]): Run[][] => {
 
 const fontSizeOf = (style: TtmlStyle): TtmlPair => {
   const [w, h] = style.fontSize ?? [DEFAULT_FONT_SIZE, DEFAULT_FONT_SIZE]
-  return [w > 0 ? w : h, h > 0 ? h : DEFAULT_FONT_SIZE]
+  const height = h > 0 ? h : DEFAULT_FONT_SIZE
+  return [w > 0 ? w : height, height]
 }
 
 const letterSpacingOf = (style: TtmlStyle): number =>
@@ -315,31 +323,48 @@ const visibleColor = (c: TtmlColor | undefined): c is TtmlColor =>
 export const layoutTtml = (doc: TtmlDocument, at: number): TtmlLayout => {
   const out: TtmlLayout = { backgrounds: [], glyphs: [] }
   for (const p of doc.paragraphs) {
-    const region = p.region?.style
-    if (!region?.origin) continue
-    const spans = p.spans.filter(s => isTtmlActive(s, at))
-    if (spans.length === 0) continue
-    const lines = ttmlLines(spans)
-    if (lines.every(l => l.length === 0)) continue
+    const activeSpans = p.spans.filter(s => isTtmlActive(s, at))
+    if (activeSpans.length === 0) continue
 
-    const [ox, oy] = region.origin
-    const [ew, eh] = region.extent ?? [0, 0]
-    const regionBg = region.backgroundColor
-    if (visibleColor(regionBg) && ew > 0 && eh > 0) {
-      out.backgrounds.push({ x: ox, y: oy, w: ew, h: eh, color: regionBg })
+    // span 側の region 指定にも対応するため、実効リージョン (s.region ?? p.region)
+    // ごとにグルーピングしてレイアウトする。
+    const groups: Array<{ region: TtmlRegion; spans: TtmlSpan[] }> = []
+    for (const s of activeSpans) {
+      const effectiveRegion = s.region ?? p.region
+      if (!effectiveRegion?.style?.origin) continue
+      const existing = groups.find(g => g.region.id === effectiveRegion.id)
+      if (existing) {
+        existing.spans.push(s)
+      } else {
+        groups.push({ region: effectiveRegion, spans: [s] })
+      }
     }
-    // span の背景色。resolver は領域の背景色も継承させるので、領域と同じ
-    // 色は二重に塗らない(半透明が濃くなる)。
-    const spanBg = (style: TtmlStyle): TtmlColor | undefined =>
-      visibleColor(style.backgroundColor) &&
-      !sameTtmlColor(style.backgroundColor, regionBg)
-        ? style.backgroundColor
-        : undefined
 
-    if (region.writingMode === 'tbrl' && region.extent) {
-      layoutVertical(out, lines, ox + ew, oy, spanBg)
-    } else {
-      layoutHorizontal(out, lines, ox, oy, spanBg)
+    for (const { region: regionObj, spans } of groups) {
+      const region = regionObj.style
+      if (!region?.origin) continue
+      const lines = ttmlLines(spans)
+      if (lines.every(l => l.length === 0)) continue
+
+      const [ox, oy] = region.origin
+      const [ew, eh] = region.extent ?? [0, 0]
+      const regionBg = region.backgroundColor
+      if (visibleColor(regionBg) && ew > 0 && eh > 0) {
+        out.backgrounds.push({ x: ox, y: oy, w: ew, h: eh, color: regionBg })
+      }
+      // span の背景色。resolver は領域の背景色も継承させるので、領域と同じ
+      // 色は二重に塗らない(半透明が濃くなる)。
+      const spanBg = (style: TtmlStyle): TtmlColor | undefined =>
+        visibleColor(style.backgroundColor) &&
+        !sameTtmlColor(style.backgroundColor, regionBg)
+          ? style.backgroundColor
+          : undefined
+
+      if (region.writingMode === 'tbrl' && region.extent) {
+        layoutVertical(out, lines, ox + ew, oy, spanBg)
+      } else {
+        layoutHorizontal(out, lines, ox, oy, spanBg)
+      }
     }
   }
   return out
@@ -473,13 +498,15 @@ export const parseCodepointAttribute = (
   value: string | null | undefined
 ): number | undefined => {
   if (!value) return undefined
-  const ref = value.match(/^&#(x?)([0-9a-fA-F]+);?$/i)
-  if (ref) {
-    const cp = parseInt(ref[2], ref[1] ? 16 : 10)
+  const trimmed = value.trim()
+  const hexRef = trimmed.match(/^&#x([0-9a-fA-F]+);?$/i)
+  const decRef = trimmed.match(/^&#([0-9]+);?$/)
+  if (hexRef || decRef) {
+    const cp = hexRef ? parseInt(hexRef[1], 16) : parseInt(decRef![1], 10)
     return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? cp : undefined
   }
-  if (value.startsWith('&#')) return undefined
-  const range = value.match(/^[uU]\+([0-9a-fA-F?]+)/)
+  if (trimmed.startsWith('&#')) return undefined
+  const range = trimmed.match(/^[uU]\+([0-9a-fA-F?]+)/)
   if (range) {
     // "U+E0??" のようなワイルドカード範囲は先頭(? を 0 とみなす)を使う。
     const cp = parseInt(range[1].replace(/\?/g, '0'), 16)

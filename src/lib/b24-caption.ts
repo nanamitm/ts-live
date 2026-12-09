@@ -27,6 +27,16 @@ export class B24Caption {
     const now = this.audioTime()
     if (!Number.isFinite(now) || now < 0 || !Number.isFinite(delay)) return
 
+    // 音声クロックが 1 秒以上巻き戻った場合(PTS ラップアラウンドや番組境界での
+    // リセット等)は、未来の lastDts に固着して字幕停止・メモリリークが起きるのを
+    // 防ぐためフィーダーをリセットする。
+    if (now + 1 < this.lastDts) {
+      this.feeder.clear()
+      this.lastDts = -Infinity
+      this.shown = null
+      this.feeder.content(now)
+    }
+
     // Decode on arrival, even if its presentation time is already past.
     // A WASM callback can deliver several PES packets at the same audio time.
     const dts = Math.max(now, this.lastDts + 0.000001)
