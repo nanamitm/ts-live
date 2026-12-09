@@ -91,7 +91,7 @@ const MAX_VIDEO_SCALE = 2.0
 // 消化しきれない AU が滞留しているとき。BS4K の GOP (約2秒) より長く取る。
 const MAX_DECODE_LAG_SEC = 3
 
-let initialized = false
+let wasmModulePromise: Promise<WasmModule> | null = null
 
 const Page: NextPage = () => {
   const router = useRouter()
@@ -195,12 +195,62 @@ const Page: NextPage = () => {
   const [volume, setVolume] = usePersistedState<number>('tsplayerVolume', 1.0)
   const [mute, setMute] = usePersistedState<boolean>('tsplayerMute', false)
 
+  const localModeRef = useRef<string>(localMode ?? 'auto')
+  const showChartsRef = useRef<boolean>(false)
+  const volumeRef = useRef<number>(volume ?? 1.0)
+  const muteRef = useRef<boolean>(!!mute)
+  const wakeLockRef = useRef<WakeLockSentinel | null>(null)
+
+  const acquireWakeLock = useCallback(() => {
+    if (wakeLockRef.current && !wakeLockRef.current.released) return
+    if (!navigator.wakeLock?.request) return
+    navigator.wakeLock
+      .request('screen')
+      .then(lock => {
+        wakeLockRef.current = lock
+        lock.addEventListener(
+          'release',
+          () => {
+            if (wakeLockRef.current === lock) {
+              wakeLockRef.current = null
+            }
+          },
+          { once: true }
+        )
+      })
+      .catch(() => {})
+  }, [])
+
+  const releaseWakeLock = useCallback(() => {
+    const lock = wakeLockRef.current
+    wakeLockRef.current = null
+    if (lock && !lock.released) {
+      lock.release().catch(() => {})
+    }
+  }, [])
+
   const stopFuncRef = useRef<() => void>(() => {})
   const stopPlayback = useCallback(() => {
     const stop = stopFuncRef.current
     stopFuncRef.current = () => {}
     stop()
-  }, [])
+    releaseWakeLock()
+  }, [releaseWakeLock])
+
+  useEffect(() => {
+    localModeRef.current = localMode ?? 'auto'
+  }, [localMode])
+  useEffect(() => {
+    volumeRef.current = volume ?? 1.0
+  }, [volume])
+  useEffect(() => {
+    muteRef.current = !!mute
+  }, [mute])
+  useEffect(() => {
+    return () => {
+      stopPlayback()
+    }
+  }, [stopPlayback])
   const [chartData, setChartData] = useState<Array<StatsData>>([
     {
       time: 0,
@@ -213,6 +263,9 @@ const Page: NextPage = () => {
     },
   ])
   const [showCharts, setShowCharts] = useState<boolean>(false)
+  useEffect(() => {
+    showChartsRef.current = showCharts
+  }, [showCharts])
   const [showCaption, setShowCaption] = usePersistedState<boolean>('tsplayerShowCaption', false)
   // 再生を切り替えるたびに加算し、Caption に字幕クリアを促すトークン。ローカル
   // ファイル切替のように service が変わらないケースで前ファイルの字幕を消す。
@@ -251,10 +304,15 @@ const Page: NextPage = () => {
     // 側はこれを受けて WASM ソフトデコードで再生し直すなどの回復を行う。
     onFatal?: () => void
   ) => {
+    if (webCodecsCtrlRef.current) {
+      webCodecsCtrlRef.current.stop()
+      webCodecsCtrlRef.current = null
+    }
     if (!canvas) return
     const config = buildWebCodecsConfig(info)
     if (!config) {
       console.error('WebCodecs: unsupported codec', info.codec)
+      onFatal?.()
       return
     }
     // canvas を表示解像度に合わせる。1440x1080 (SAR 4:3) のような非正方画素は
@@ -540,50 +598,62 @@ const Page: NextPage = () => {
     })()
   }
 
-  const [wakeLock, setWakeLock] = useState<WakeLockSentinel>()
   const [wasmMod, setWasmMod] = useState<WasmModule | null>(null)
   // WebGPU 非対応や WASM 読み込み失敗を握り潰さずに画面へ出す。
   const [initError, setInitError] = useState<string | null>(null)
 
   useEffect(() => {
-    // WASM は <script> をグローバルに読み込むので、初期化は一度きり。
-    // (React StrictMode の二重マウントでも二重ロードしない)
-    if (initialized) {
-      return
-    }
-    initialized = true
-    ;(async () => {
-      const gpu = (navigator as any).gpu
-      if (!gpu) {
-        throw new Error(
-          'このブラウザでは WebGPU が使えません。Chrome/Edge の最新版でお試しください。'
-        )
-      }
-      const adapter = await gpu.requestAdapter()
-      if (!adapter) {
-        throw new Error('WebGPU アダプタを取得できませんでした。')
-      }
-      const device = await adapter.requestDevice()
-      const loadedModule = await new Promise<WasmModule>((resolve, reject) => {
-        const script = document.createElement('script')
-        script.onload = () => {
-          ;(window as any)
-            .createWasmModule({ preinitializedWebGPUDevice: device })
-            .then(resolve)
-            .catch(reject)
+    let cancelled = false
+    // WASM は <script> をグローバルに読み込むので、初期化 Promise を共有する。
+    // 再マウント時もキャッシュされた Promise から wasmMod を復元できる。
+    if (!wasmModulePromise) {
+      wasmModulePromise = (async () => {
+        const gpu = (navigator as any).gpu
+        if (!gpu) {
+          throw new Error(
+            'このブラウザでは WebGPU が使えません。Chrome/Edge の最新版でお試しください。'
+          )
         }
-        script.onerror = () =>
-          reject(new Error('/wasm/ts-live.js の読み込みに失敗しました。'))
-        script.src = '/wasm/ts-live.js'
-        document.head.appendChild(script)
+        const adapter = await gpu.requestAdapter()
+        if (!adapter) {
+          throw new Error('WebGPU アダプタを取得できませんでした。')
+        }
+        const device = await adapter.requestDevice()
+        return await new Promise<WasmModule>((resolve, reject) => {
+          const script = document.createElement('script')
+          script.onload = () => {
+            ;(window as any)
+              .createWasmModule({ preinitializedWebGPUDevice: device })
+              .then(resolve)
+              .catch((err: unknown) => {
+                script.remove()
+                reject(err)
+              })
+          }
+          script.onerror = () => {
+            script.remove()
+            reject(new Error('/wasm/ts-live.js の読み込みに失敗しました。'))
+          }
+          script.src = '/wasm/ts-live.js'
+          document.head.appendChild(script)
+        })
+      })()
+    }
+    wasmModulePromise
+      .then(loadedModule => {
+        if (!cancelled) setWasmMod(loadedModule)
       })
-      setWasmMod(loadedModule)
-    })().catch((ex: unknown) => {
-      console.error('WASM initialization failed:', ex)
-      // 失敗したままだと再試行できないのでフラグを戻す。
-      initialized = false
-      setInitError(ex instanceof Error ? ex.message : String(ex))
-    })
+      .catch((ex: unknown) => {
+        console.error('WASM initialization failed:', ex)
+        // 失敗したままだと再試行できないのでキャッシュを戻す。
+        wasmModulePromise = null
+        if (!cancelled) {
+          setInitError(ex instanceof Error ? ex.message : String(ex))
+        }
+      })
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   useEffect(() => {
@@ -867,13 +937,11 @@ const Page: NextPage = () => {
     setCaptionResetToken(t => t + 1)
 
     // 視聴中のスリープを避ける
-    if (!wakeLock) {
-      // 拒否されても再生は続ける (非表示タブ・権限なし・再接続時など)。
-      navigator.wakeLock
-        .request('screen')
-        .then(lock => setWakeLock(lock))
-        .catch(() => {})
-    }
+    acquireWakeLock()
+
+    // 直前のローカル再生(一時停止中のシーク)が途中で中断されるとゲインが 0 の
+    // まま残るので、再生開始時に現在の音量へ戻しておく。
+    Module.setAudioGain(muteRef.current ? 0 : volumeRef.current)
 
     // ARIB字幕パケットそのものを受け取るコールバック
     // Module.setCaptionCallback(captionData => {
@@ -924,6 +992,7 @@ const Page: NextPage = () => {
           liveForceSoftwareServiceRef.current !== liveService.id
         if (wantWebCodecs) {
           Module.setVideoStreamInfoCallback((info: VideoStreamInfo) => {
+            if (stopped) return
             console.log('videoStreamInfo:', info)
             if (info.webCodecs) {
               startWebCodecs(Module, wcCanvasRef.current, info, () => {
@@ -1012,8 +1081,10 @@ const Page: NextPage = () => {
                 } catch (ex) {
                   if (typeof ex === 'number') {
                     console.error(Module.getExceptionMsg(ex))
-                    throw ex
+                  } else {
+                    console.error('stream feed error:', ex)
                   }
+                  throw ex
                 }
               }
               ret = await reader.read()
@@ -1095,11 +1166,9 @@ const Page: NextPage = () => {
     setDrawer(false)
 
     // 視聴中のスリープを避ける
-    if (!wakeLock) {
-      navigator.wakeLock.request('screen').then(lock => setWakeLock(lock)).catch(() => {})
-    }
+    acquireWakeLock()
 
-    if (showCharts) {
+    if (showChartsRef.current) {
       Module.setStatsCallback(statsCallback)
     } else {
       Module.setStatsCallback(null)
@@ -1137,12 +1206,13 @@ const Page: NextPage = () => {
         }
       }
       // 再生モード(TLV=BS4K / TS=2K)を確定する。auto は先頭バイトで判定。
-      const layout = localMode === 'tlv' ? undefined : findTsPacketLayout(
+      const currentLocalMode = localModeRef.current
+      const layout = currentLocalMode === 'tlv' ? undefined : findTsPacketLayout(
         new Uint8Array(await src.slice(0, CONTAINER_PROBE_SIZE).arrayBuffer())
       )
-      const tlv = localMode === 'tlv' || (localMode !== 'ts' && !layout)
+      const tlv = currentLocalMode === 'tlv' || (currentLocalMode !== 'ts' && !layout)
       const m2ts = layout?.stride === 192
-      console.log('local file mode', file.name, { localMode, tlv })
+      console.log('local file mode', file.name, { localMode: currentLocalMode, tlv })
       // 直前の再生停止(reset)の後片付けが終わるのを待つ
       await waitForDecoderReset(Module, () => aborted)
       if (aborted) return
@@ -1175,11 +1245,12 @@ const Page: NextPage = () => {
         typeof VideoDecoder !== 'undefined' && !localForceSoftwareRef.current
       if (wantWebCodecs) {
         Module.setVideoStreamInfoCallback((info: VideoStreamInfo) => {
+          if (aborted) return
           console.log('videoStreamInfo:', info)
           if (info.webCodecs) {
             startWebCodecs(Module, wcCanvasRef.current, info, () => {
               localForceSoftwareRef.current = true
-              playLocalFile(file, startOffset)
+              playLocalFile(file, startOffset, pauseAtStart)
             })
           }
           if (info.webCodecs) {
@@ -1199,7 +1270,8 @@ const Page: NextPage = () => {
       // 数百ミリ秒ぶん音が出てしまうので、ゲインを 0 にして黙らせておく。
       if (pauseAtStart) {
         Module.setAudioGain(0)
-        const restoreGain = () => Module.setAudioGain(mute ? 0 : volume ?? 1.0)
+        const restoreGain = () =>
+          Module.setAudioGain(muteRef.current ? 0 : volumeRef.current)
         const baseWasmFrames = Module.getDisplayedFrameCount()
         const baseWcFrames = wcFramesDrawnRef.current
         ;(async () => {
@@ -1215,11 +1287,14 @@ const Page: NextPage = () => {
             }
             await sleep(50)
           }
+          if (aborted) return
           // 5 秒経っても 1 枚も出ない (デコードできない位置など)。そのまま
           // 再生を続けるより一時停止しておく方が意図に近い。
-          if (!aborted) setPlaybackPaused(true)
+          setPlaybackPaused(true)
           restoreGain()
         })()
+      } else {
+        Module.setAudioGain(muteRef.current ? 0 : volumeRef.current)
       }
 
       console.log('start local file', src.name, src.size, 'from', startOffset)
@@ -1238,7 +1313,10 @@ const Page: NextPage = () => {
           if (ret.value) {
             try {
               while (true) {
-                if (aborted) break
+                if (aborted) {
+                  reader.cancel().catch(() => {})
+                  break
+                }
                 const buffer = Module.getNextInputBuffer(ret.value.length)
                 if (!buffer) {
                   // バッファ満杯: ライブと同じくデコード側が消費するまで待つ
@@ -1252,9 +1330,12 @@ const Page: NextPage = () => {
             } catch (ex) {
               if (typeof ex === 'number') {
                 console.error(Module.getExceptionMsg(ex))
-                throw ex
+              } else {
+                console.error('local file feed error:', ex)
               }
+              throw ex
             }
+            if (aborted) break
           }
           ret = await reader.read()
         }
