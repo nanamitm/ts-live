@@ -181,8 +181,11 @@ double probeTlvDuration(size_t headSize, double tailOffset, size_t tailSize,
               int err = av_read_frame(format, packet);
               // 途中の壊れたパケット(INVALIDDATA など)は再生系と同じく読み
               // 飛ばす。終わり扱いにすると、そこまでの長さしか取れない。
-              if (err < 0 && err != AVERROR_EOF && !avio_feof(format->pb) &&
-                  ++errors < 1000)
+              // 未取得の中間領域(AVERROR(EIO))は即座に末尾シークへ進む。
+              const bool ioError =
+                  err == AVERROR(EIO) || format->pb->error == AVERROR(EIO);
+              if (err < 0 && err != AVERROR_EOF && !ioError &&
+                  !avio_feof(format->pb) && ++errors < 1000)
                 continue;
               if (err < 0) {
                 errors = 0;
@@ -198,6 +201,7 @@ double probeTlvDuration(size_t headSize, double tailOffset, size_t tailSize,
                 format->pb->error = 0;
                 continue;
               }
+              errors = 0;
               auto st = format->streams[packet->stream_index];
               auto type = st->codecpar->codec_type;
               if (packet->pts != AV_NOPTS_VALUE &&
