@@ -2098,7 +2098,8 @@ static void resetSwr() {
 }
 
 // 現在再生中の音声 PTS(秒)の推定値。AudioWorklet に積まれている未再生ぶんを
-// フレームの PTS から引く。AudioWorklet は 48000Hz 固定のため分母も 48000 固定。
+// フレームの PTS から引く。AudioWorklet は 48000Hz 固定のため分母も 48000
+// 固定。
 static double estimateAudioPlayTime(const AVFrame *audioFrame,
                                     int bufferedSamples) {
   if (audioFrame->pts == AV_NOPTS_VALUE || audioFrame->time_base.den == 0 ||
@@ -2510,10 +2511,11 @@ void decoderMainloop() {
     const int inChannels = frame->ch_layout.nb_channels;
     const AVSampleFormat inFormat = (AVSampleFormat)frame->format;
     // AudioWorklet へそのまま渡せるのは「48kHz / 2ch のプレーナ float」だけ。
-    // それ以外 (44.1kHz 等や 22.2ch/5.1ch、パック形式) は swresample で変換する。
+    // それ以外 (44.1kHz 等や 22.2ch/5.1ch、パック形式) は swresample
+    // で変換する。
     const bool directFeed = frame->sample_rate == AUDIO_WORKLET_SAMPLE_RATE &&
-                            inChannels == 2 &&
-                            inFormat == AV_SAMPLE_FMT_FLTP && frame->data[1];
+                            inChannels == 2 && inFormat == AV_SAMPLE_FMT_FLTP &&
+                            frame->data[1];
 
     if (frame->sample_rate <= 0 || inChannels <= 0) {
       spdlog::warn("skip audio frame: sample_rate:{} channels:{}",
@@ -2527,9 +2529,9 @@ void decoderMainloop() {
     const int tempoDiv =
         audioTempoDivisor(currentAudioTempo.load(std::memory_order_relaxed));
     if (tempoDiv > 1) {
-      int outSamples = (int)av_rescale_rnd(
-          frame->nb_samples, AUDIO_WORKLET_SAMPLE_RATE, frame->sample_rate,
-          AV_ROUND_UP);
+      int outSamples =
+          (int)av_rescale_rnd(frame->nb_samples, AUDIO_WORKLET_SAMPLE_RATE,
+                              frame->sample_rate, AV_ROUND_UP);
       static std::vector<float> silence;
       if ((int)silence.size() < outSamples) {
         silence.assign(outSamples, 0.0f);
@@ -2550,7 +2552,8 @@ void decoderMainloop() {
       } else {
         av_channel_layout_copy(&inLayout, &frame->ch_layout);
       }
-      if (!swr || av_channel_layout_compare(&swrChannelLayout, &inLayout) != 0 ||
+      if (!swr ||
+          av_channel_layout_compare(&swrChannelLayout, &inLayout) != 0 ||
           sample_rate != frame->sample_rate || swrInputFormat != inFormat) {
         const char *fromName = av_get_sample_fmt_name(swrInputFormat);
         const char *toName = av_get_sample_fmt_name(inFormat);
