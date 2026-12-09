@@ -625,7 +625,7 @@ const Page: NextPage = () => {
             ;(window as any)
               .createWasmModule({ preinitializedWebGPUDevice: device })
               .then(resolve)
-              .catch(err => {
+              .catch((err: unknown) => {
                 script.remove()
                 reject(err)
               })
@@ -938,6 +938,10 @@ const Page: NextPage = () => {
 
     // 視聴中のスリープを避ける
     acquireWakeLock()
+
+    // 直前のローカル再生(一時停止中のシーク)が途中で中断されるとゲインが 0 の
+    // まま残るので、再生開始時に現在の音量へ戻しておく。
+    Module.setAudioGain(muteRef.current ? 0 : volumeRef.current)
 
     // ARIB字幕パケットそのものを受け取るコールバック
     // Module.setCaptionCallback(captionData => {
