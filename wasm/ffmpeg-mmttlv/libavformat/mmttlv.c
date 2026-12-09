@@ -47,6 +47,26 @@ enum {
     CONTEXT_IDENTIFICATION_NO_COMPRESSED_HEADER                = 0x61,
 };
 
+// A byte immediately following a sync byte is only plausibly a TLV
+// packet_type if it is one of the defined values below. Requiring this at
+// every candidate sync point (both the initial and the lookahead one)
+// considerably reduces the odds of locking onto a coincidental 0x7F byte
+// inside otherwise-arbitrary (e.g. compressed video) packet payload data.
+static int mmttlv_valid_packet_type(uint8_t type)
+{
+    switch (type) {
+    case UNDEFINED_PACKET:
+    case IPV4_PACKET:
+    case IPV6_PACKET:
+    case HEADER_COMPRESSED_IP_PACKET:
+    case TRANSMISSION_CONTROL_PACKET:
+    case NULL_PACKET:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int mmttlv_probe(const AVProbeData *p)
 {
     size_t   i;
@@ -56,34 +76,28 @@ static int mmttlv_probe(const AVProbeData *p)
     int processed  = 0;
     int recognized = 0;
 
-    // Since we always join a live stream mid-packet, the first bytes we see
-    // are effectively arbitrary (e.g. compressed video payload) until we
-    // happen upon the real packet boundary. Any 0x7F byte within that
-    // otherwise-arbitrary data is a candidate "false" sync point; if we
-    // don't recognize *and skip past* those quickly, we can burn our whole
-    // scan budget (processed < 100) rescanning garbage overlapping bytes one
-    // at a time without ever reaching a real, well-formed packet, yielding
-    // an unfairly (and sometimes fatally) low score. So: any sync byte
-    // followed by a plausible packet_type is treated as recognized and
-    // fully skipped via its declared length, regardless of deeper
-    // per-type validity (e.g. compressed-IP context identification) which
-    // isn't needed just to establish confidence that this is TLV data.
-    for (i = 0; i + 4 < p->buf_size && processed < 100;) {
+    for (i = 0; i + 4 <= (size_t)p->buf_size && processed < 100;) {
         if (p->buf[i] != HEADER_BYTE) {
             ++i;
             continue;
         }
 
         packet_type = p->buf[i + 1];
-        if (packet_type > 0x04 && packet_type < 0xFD) {
+        if (!mmttlv_valid_packet_type(packet_type)) {
             ++i;
             continue;
         }
         ++processed;
 
         data_length = AV_RB16(p->buf + i + 2);
-        ++recognized;
-        i += 4 + data_length;
+        if (i + 4 + (size_t)data_length + 1 < (size_t)p->buf_size &&
+            p->buf[i + 4 + data_length] == HEADER_BYTE &&
+            mmttlv_valid_packet_type(p->buf[i + 4 + data_length + 1])) {
+            ++recognized;
+            i += 4 + data_length;
+        } else {
+            ++i;
+        }
     }
 
     return recognized * AVPROBE_SCORE_MAX / FFMAX(processed, 10);
@@ -158,12 +172,16 @@ static int mmttlv_read_compressed_ip_packet(
 
     if (program == NULL) {
         AVProgram *p = av_new_program(s, context_id);
-        if (p == NULL) return AVERROR(errno);
+        if (p == NULL) return AVERROR(ENOMEM);
 
         program = av_malloc(sizeof(struct Program));
-        if (program == NULL) return AVERROR(errno);
+        if (program == NULL) return AVERROR(ENOMEM);
 
         program->mmtp = ff_mmtp_parse_open(p);
+        if (program->mmtp == NULL) {
+            av_free(program);
+            return AVERROR(ENOMEM);
+        }
         program->next = ctx->programs;
         ctx->programs = program;
         program->cid  = context_id;
@@ -187,26 +205,6 @@ static int mmttlv_read_compressed_ip_packet(
     return ff_mmtp_parse_packet(program->mmtp, s, pkt, buf, size);
 }
 
-// A byte immediately following a sync byte is only plausibly a TLV
-// packet_type if it is one of the defined values below. Requiring this at
-// every candidate sync point (both the initial and the lookahead one)
-// considerably reduces the odds of locking onto a coincidental 0x7F byte
-// inside otherwise-arbitrary (e.g. compressed video) packet payload data.
-static int mmttlv_valid_packet_type(uint8_t type)
-{
-    switch (type) {
-    case UNDEFINED_PACKET:
-    case IPV4_PACKET:
-    case IPV6_PACKET:
-    case HEADER_COMPRESSED_IP_PACKET:
-    case TRANSMISSION_CONTROL_PACKET:
-    case NULL_PACKET:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
 // Resynchronize to a TLV packet boundary by scanning for a sync byte
 // (HEADER_BYTE) followed by a plausible packet_type, whose declared length
 // leads to another such sync byte + packet_type pair. This is retried
@@ -228,7 +226,7 @@ static int mmttlv_resync(AVFormatContext *s, struct MMTTLVContext *ctx)
         if ((err = ffio_ensure_seekback(s->pb, 4)) < 0)
             return err;
 
-        if ((err = avio_read(s->pb, header, 4)) < 0)
+        if ((err = ffio_read_size(s->pb, header, 4)) < 0)
             return avio_feof(s->pb) ? AVERROR_EOF : err;
 
         if (header[0] != HEADER_BYTE || !mmttlv_valid_packet_type(header[1])) {
@@ -248,7 +246,7 @@ static int mmttlv_resync(AVFormatContext *s, struct MMTTLVContext *ctx)
         if ((pos = avio_skip(s->pb, 4 + size)) < 0)
             return (int) pos;
 
-        if ((err = avio_read(s->pb, header, 2)) < 0)
+        if ((err = ffio_read_size(s->pb, header, 2)) < 0)
             return avio_feof(s->pb) ? AVERROR_EOF : err;
 
         if (header[0] == HEADER_BYTE && mmttlv_valid_packet_type(header[1])) {
@@ -288,6 +286,8 @@ static int mmttlv_read_packet(AVFormatContext *s, AVPacket *pkt)
             return err;
     }
 
+    if ((err = ffio_ensure_seekback(s->pb, 4)) < 0)
+        return err;
     if (pkt != NULL) pkt->pos = ctx->last_pos;
     if ((err = ffio_read_size(s->pb, header, 4)) < 0)
         return avio_feof(s->pb) ? AVERROR_EOF : err;
@@ -302,6 +302,7 @@ static int mmttlv_read_packet(AVFormatContext *s, AVPacket *pkt)
             return (int) pos;
         if ((err = mmttlv_resync(s, ctx)) < 0)
             return err;
+        if (pkt != NULL) pkt->pos = ctx->last_pos;
         if ((err = ffio_read_size(s->pb, header, 4)) < 0)
             return avio_feof(s->pb) ? AVERROR_EOF : err;
         ctx->last_pos += 4;
@@ -317,9 +318,12 @@ static int mmttlv_read_packet(AVFormatContext *s, AVPacket *pkt)
     }
 
     if (ctx->cap < size) {
+        uint8_t *new_buf = av_malloc(size);
+        if (new_buf == NULL)
+            return AVERROR(ENOMEM);
         av_free(ctx->buf);
-        if ((ctx->buf = av_malloc(ctx->cap = size)) == NULL)
-            return AVERROR(errno);
+        ctx->buf = new_buf;
+        ctx->cap = size;
     }
     if ((err = ffio_read_size(s->pb, ctx->buf, size)) < 0)
         return avio_feof(s->pb) ? AVERROR_EOF : err;
@@ -407,27 +411,35 @@ static int64_t mmttlv_read_timestamp(
     int64_t *pos, int64_t pos_limit)
 {
     struct MMTTLVContext *ctx = s->priv_data;
+    AVPacket             *packet;
 
     if ((*pos = avio_seek(s->pb, *pos, SEEK_SET)) < 0)
-        return (int) *pos;
+        return AV_NOPTS_VALUE;
+
+    packet = av_packet_alloc();
+    if (packet == NULL)
+        return AV_NOPTS_VALUE;
 
     while (pos_limit > 0) {
-        AVPacket      packet = {0};
-        const int     err    = mmttlv_read_packet(s, &packet);
-        const int64_t ts     = packet.dts;
-        const int64_t off    = packet.pos;
-        const int     sid    = packet.stream_index;
-        av_packet_unref(&packet);
+        const int     err = mmttlv_read_packet(s, packet);
+        const int64_t ts  = packet->dts;
+        const int64_t off = packet->pos;
+        const int     sid = packet->stream_index;
+        av_packet_unref(packet);
         if (err >= 0 && (stream_index < 0 || sid == stream_index)) {
             *pos = off;
+            av_packet_free(&packet);
             return ts;
         }
         pos_limit -= ctx->last_pos - *pos;
         *pos = ctx->last_pos;
-        if (err < 0 && err != FFERROR_REDO)
+        if (err < 0 && err != FFERROR_REDO) {
+            av_packet_free(&packet);
             return AV_NOPTS_VALUE;
+        }
     }
 
+    av_packet_free(&packet);
     return AV_NOPTS_VALUE;
 }
 

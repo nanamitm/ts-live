@@ -23,8 +23,8 @@ FetchContent_Declare(
   GIT_TAG master-260428
   # PATCH_COMMAND patch -p1 < ${CMAKE_CURRENT_SOURCE_DIR}/tsreadex-cmake.patch && patch -p1 < ${CMAKE_CURRENT_SOURCE_DIR}/tsreadex-copy-audio.patch || true
 )
-set(CMAKE_C_FLAGS "-matomics -mbulk-memory -msimd128 -funroll-loops")
-set(CMAKE_CXX_FLAGS "-matomics -mbulk-memory -msimd128 -funroll-loops")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -matomics -mbulk-memory -msimd128 -funroll-loops")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -matomics -mbulk-memory -msimd128 -funroll-loops")
 set(EXTRA_CFLAGS "-Wno-error=declaration-after-statement")
 FetchContent_MakeAvailable(fmt spdlog tsreadex)
 
