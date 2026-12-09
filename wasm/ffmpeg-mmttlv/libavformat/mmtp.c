@@ -1468,7 +1468,14 @@ emit_packet(MMTPContext *ctx, struct Streams *st, uint8_t *data, int size)
             &out_data, &out_size,
             data, size
         );
-        if (consumed <= 0 || consumed > size)
+        // The parser callback is called directly, so mirror av_parser_parse2():
+        // a negative return (the frame ended inside previously buffered data,
+        // e.g. hevc_find_frame_end() returning i - 5 for a NAL at the start of
+        // the buffer) means nothing of this buffer was consumed yet. The
+        // parser then emits the previous frame and this buffer is fed again.
+        if (consumed < 0)
+            consumed = 0;
+        if (consumed > size || (consumed == 0 && out_data == NULL))
             return AVERROR_INVALIDDATA;
         data += consumed;
         size -= consumed;
