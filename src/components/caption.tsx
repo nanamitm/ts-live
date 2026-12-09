@@ -294,7 +294,7 @@ const Caption: React.FC<Props> = ({
           // TMD=1111 は時刻制御なしで、begin/end を読まない(ARIB TR-B39
           // 8.5.9.2)。
           const doc = wasm.parseTtml(xml, tmd === TMD_NO_TIME_CONTROL)
-          if (doc.error) {
+          if (doc.error !== undefined) {
             console.warn('TTML rejected:', doc.error)
             return
           }
