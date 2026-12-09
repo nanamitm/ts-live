@@ -2270,7 +2270,7 @@ void decoderMainloop() {
 
   // reset() の後片付けが終わるまでは何も出さない。前番組のキューに残った音声を
   // AudioWorklet へ流してしまうと、reset() で捨てた意味がなくなる。
-  if (!resetCompleted.load()) {
+  if (!isResetCompleted()) {
     return;
   }
 
