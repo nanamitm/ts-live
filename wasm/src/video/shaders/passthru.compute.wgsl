@@ -37,8 +37,8 @@ fn main(
 ) {
   let col = coord3[0];
   let row = coord3[1];
-  let u = (load(currentU, col, row) - 128.0 / 255.0) * (128.0 / (128.0 - 16.0));
-  let v = (load(currentV, col, row) - 128.0 / 255.0) * (128.0 / (128.0 - 16.0));
+  let u = (load(currentU, col, row) - 128.0 / 255.0) * (255.0 / (240.0 - 16.0));
+  let v = (load(currentV, col, row) - 128.0 / 255.0) * (255.0 / (240.0 - 16.0));
   let y00 = (load(currentY, 2 * col + 0, 2 * row + 0) - 16.0 / 255.0) * (255.0 / (235.0 - 16.0));
   let y01 = (load(currentY, 2 * col + 0, 2 * row + 1) - 16.0 / 255.0) * (255.0 / (235.0 - 16.0));
   let y10 = (load(currentY, 2 * col + 1, 2 * row + 0) - 16.0 / 255.0) * (255.0 / (235.0 - 16.0));

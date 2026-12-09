@@ -42,16 +42,9 @@ fn bordered(x_: i32, y_: i32, dim: vec2<i32>) -> vec2<i32> {
 }
 
 fn load(tex: texture_2d<f32>, x: i32, y: i32) -> f32 {
-
-  // https://www.w3.org/TR/WGSL/#textureload
-  // If an out of bounds access occurs, the built-in function returns one of:
-  // - The data for some texel within bounds of the texture
-  // - A vector (0,0,0,0) or (0,0,0,1) of the appropriate type for non-depth textures
-  // - 0.0 for depth textures
-  // とあるので、実装によって結果が違うかも・・・
-  return textureLoad(tex, vec2<i32>(x, y), 0)[0];
-
-  // return textureLoad(tex, bordered(x, y, textureDimensions(tex)), 0)[0];
+  let dim = vec2<i32>(textureDimensions(tex));
+  let pos = clamp(bordered(x, y, dim), vec2<i32>(0, 0), dim - vec2<i32>(1, 1));
+  return textureLoad(tex, pos, 0)[0];
 }
 
 fn avg(a: f32, b: f32) -> f32 {
@@ -116,22 +109,18 @@ fn yadif(cur: texture_2d<f32>, prev: texture_2d<f32>, next: texture_2d<f32>, x: 
     // (FFmpeg の yadif が parity で prev2/next2 を選ぶのと同じ)
     var d: f32;
     var tmp_diff0: f32;
-    var tmp_diff1: f32;
-    var tmp_diff2: f32;
+    let tmp_diff1 = avg(absd(load(prev, x, y - 1), c), absd(load(prev, x, y + 1), e));
+    let tmp_diff2 = avg(absd(load(next, x, y - 1), c), absd(load(next, x, y + 1), e));
     var b: f32;
     var f: f32;
     if (parity) {
       d = avg(load(cur, x, y), load(next, x, y));
       tmp_diff0 = absd(load(cur, x, y), load(next, x, y)) / 2.0;
-      tmp_diff1 = avg(absd(load(cur, x, y - 1), c), absd(load(cur, x, y + 1), e));
-      tmp_diff2 = avg(absd(load(next, x, y - 1), c), absd(load(next, x, y + 1), e));
       b = avg(load(cur, x, y - 2), load(next, x, y - 2));
       f = avg(load(cur, x, y + 2), load(next, x, y + 2));
     } else {
       d = avg(load(prev, x, y), load(cur, x, y));
       tmp_diff0 = absd(load(prev, x, y), load(cur, x, y)) / 2.0;
-      tmp_diff1 = avg(absd(load(prev, x, y - 1), c), absd(load(prev, x, y + 1), e));
-      tmp_diff2 = avg(absd(load(cur, x, y - 1), c), absd(load(cur, x, y + 1), e));
       b = avg(load(prev, x, y - 2), load(cur, x, y - 2));
       f = avg(load(prev, x, y + 2), load(cur, x, y + 2));
     }
@@ -177,8 +166,8 @@ fn main(
 ) {
   var col = i32(coord3[0]);
   var row = i32(coord3[1]);
-  var u = (yadif(currentU, prevU, nextU, col, row) - 128.0 / 255.0) * 128.0 / (128.0 - 16.0);
-  var v = (yadif(currentV, prevV, nextV, col, row) - 128.0 / 255.0) * 128.0 / (128.0 - 16.0);
+  var u = (yadif(currentU, prevU, nextU, col, row) - 128.0 / 255.0) * 255.0 / (240.0 - 16.0);
+  var v = (yadif(currentV, prevV, nextV, col, row) - 128.0 / 255.0) * 255.0 / (240.0 - 16.0);
   var y00 = (yadif(currentY, prevY, nextY, 2 * col + 0, 2 * row + 0) - 16.0 / 255.0) * 255.0 / (235.0 - 16.0);
   var y01 = (yadif(currentY, prevY, nextY, 2 * col + 0, 2 * row + 1) - 16.0 / 255.0) * 255.0 / (235.0 - 16.0);
   var y10 = (yadif(currentY, prevY, nextY, 2 * col + 1, 2 * row + 0) - 16.0 / 255.0) * 255.0 / (235.0 - 16.0);
