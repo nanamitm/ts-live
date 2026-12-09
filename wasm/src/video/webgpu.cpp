@@ -428,9 +428,7 @@ void resizeSwapChain(int width, int height) {
   createSwapChain(width, height);
 }
 
-void resetWebGpu() {
-  ctx.validFrameCount = 0;
-}
+void resetWebGpu() { ctx.validFrameCount = 0; }
 
 void initWebGpu() {
   ctx.device = emscripten_webgpu_get_device();
