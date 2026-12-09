@@ -260,9 +260,14 @@ double getAudioPlaybackTime() {
   return currentAudioPlaybackTime.load(std::memory_order_relaxed);
 }
 
+std::mutex downloaderThreadMtx;
 std::thread downloaderThread;
 
 std::atomic<bool> resetedDownloader{false};
+std::atomic<bool> hasCaptionCallback{false};
+uint64_t inputBufferGen = 0;
+uint64_t reservedInputGen = 0;
+size_t reservedInputSize = 0;
 
 std::vector<emscripten::val> statsBuffer;
 
@@ -273,6 +278,7 @@ const size_t donwloadRangeSize = 2 * 1024 * 1024;
 // Callback register
 void setCaptionCallback(emscripten::val callback) {
   captionCallback = callback;
+  hasCaptionCallback.store(!callback.isNull(), std::memory_order_relaxed);
 }
 
 void setStatsCallback(emscripten::val callback) {
@@ -447,20 +453,26 @@ AVStream *selectedAudioStream() {
 // Buffer control
 emscripten::val getNextInputBuffer(size_t nextSize) {
   std::lock_guard<std::mutex> lock(inputBufferMtx);
-  if (inputBufferWriteIndex + nextSize >= MAX_INPUT_BUFFER &&
+  if (nextSize >= MAX_INPUT_BUFFER) {
+    spdlog::error("requested input buffer too large: {}", nextSize);
+    return emscripten::val::null();
+  }
+  if (inputBufferWriteIndex >= MAX_INPUT_BUFFER - nextSize &&
       inputBufferReadIndex > 0) {
     size_t remainSize = inputBufferWriteIndex - inputBufferReadIndex;
     memmove(&inputBuffer[0], &inputBuffer[inputBufferReadIndex], remainSize);
     inputBufferReadIndex = 0;
     inputBufferWriteIndex = remainSize;
   }
-  if (inputBufferWriteIndex + nextSize >= MAX_INPUT_BUFFER) {
+  if (inputBufferWriteIndex >= MAX_INPUT_BUFFER - nextSize) {
     // 入力リングバッファが満杯。JS 側へ null を返して投入を待たせるための
     // 正常なバックプレッシャであり(特にローカルファイル再生では常時満杯に
     // なりやすい)、エラーではないので debug レベルで記録する。
     spdlog::debug("input buffer full (backpressure)");
     return emscripten::val::null();
   }
+  reservedInputGen = inputBufferGen;
+  reservedInputSize = nextSize;
   auto retVal = emscripten::val(emscripten::typed_memory_view<uint8_t>(
       nextSize, &inputBuffer[inputBufferWriteIndex]));
   waitCv.notify_all();
@@ -616,19 +628,31 @@ void setInputEnded() {
 
 void commitInputData(size_t nextSize) {
   std::lock_guard<std::mutex> lock(inputBufferMtx);
+  if (reservedInputGen != inputBufferGen || nextSize > reservedInputSize ||
+      nextSize > MAX_INPUT_BUFFER - inputBufferWriteIndex) {
+    spdlog::warn("commitInputData ignored: size={} reserved={} avail={}",
+                 nextSize, reservedInputSize,
+                 MAX_INPUT_BUFFER - inputBufferWriteIndex);
+    reservedInputSize = 0;
+    return;
+  }
   inputBufferWriteIndex += nextSize;
+  reservedInputSize = 0;
   waitCv.notify_all();
   spdlog::debug("commit {} bytes", nextSize);
 }
 
 // reset
 void resetInternal() {
-  spdlog::info("downloaderThread joinable: {}", downloaderThread.joinable());
-  if (downloaderThread.joinable()) {
-    resetedDownloader = true;
-    spdlog::info("join to downloader thread");
-    downloaderThread.join();
-    spdlog::info("done.");
+  {
+    std::lock_guard<std::mutex> lock(downloaderThreadMtx);
+    spdlog::info("downloaderThread joinable: {}", downloaderThread.joinable());
+    if (downloaderThread.joinable()) {
+      resetedDownloader = true;
+      spdlog::info("join to downloader thread");
+      downloaderThread.join();
+      spdlog::info("done.");
+    }
   }
   {
     std::lock_guard<std::mutex> lock(inputBufferMtx);
@@ -639,6 +663,8 @@ void resetInternal() {
     paused = false;
     inputBufferReadIndex = 0;
     inputBufferWriteIndex = 0;
+    inputBufferGen++;
+    reservedInputSize = 0;
     servicefilter.ClearPackets();
     servicefilterRemain = 0;
   }
@@ -722,16 +748,20 @@ void resetInternal() {
 // いるデコードスレッドと同じ状態を触っていた (JS 側は「たぶん落ち着くだろう」
 // という 500ms の待ちで誤魔化していた)。今は片付けそのものをデコードスレッド
 // に任せ、終わったことをこのフラグで知らせる。
-std::atomic<bool> resetCompleted{true};
+std::atomic<uint64_t> resetRequestSeq{0};
+std::atomic<uint64_t> resetCompletedSeq{0};
 
-bool isResetCompleted() { return resetCompleted.load(); }
+bool isResetCompleted() {
+  return resetCompletedSeq.load(std::memory_order_acquire) ==
+         resetRequestSeq.load(std::memory_order_acquire);
+}
 
 static void resetSwr();
 
 void reset() {
   spdlog::debug("reset()");
-  resetCompleted = false;
-  resetedDecoder = true;
+  resetRequestSeq.fetch_add(1, std::memory_order_acq_rel);
+  resetedDecoder.store(true, std::memory_order_release);
   resetedDownloader = true;
   // AudioWorklet に溜まっている前番組の音声も捨てる。捨てないと、切替直後に
   // バッファ長ぶん (最大数百ms) 前番組の音が鳴ってから新しい音声に変わる。
@@ -1040,7 +1070,7 @@ void videoDecoderThreadFunc(std::atomic<bool> &terminateFlag) {
       // 中間キューへ渡すだけ。これでデコードスレッドは変換に時間を取られず
       // フル速度でデコードでき、変換 (4K swscale) は別スレッドで並列に進む。
       AVFrame *cloneFrame = av_frame_clone(frame);
-      {
+      if (cloneFrame != nullptr) {
         std::lock_guard<std::mutex> lock(videoConvertMtx);
         videoConvertQueue.push_back(cloneFrame);
         videoConvertCv.notify_all();
@@ -1232,26 +1262,36 @@ void videoConvertThreadFunc(std::atomic<bool> &terminateFlag) {
       }
       if (swsContext != nullptr) {
         outFrame = av_frame_alloc();
-        outFrame->format = AV_PIX_FMT_YUV420P;
-        outFrame->width = raw->width;
-        outFrame->height = raw->height;
-        if (av_frame_get_buffer(outFrame, 0) < 0) {
-          spdlog::error("av_frame_get_buffer for conversion failed");
-          av_frame_free(&outFrame);
+        if (outFrame == nullptr) {
+          spdlog::error("av_frame_alloc for conversion failed");
         } else {
-          av_frame_copy_props(outFrame, raw);
-          // 下流は time_base が有効である前提で PTS を時刻に直す。
-          // av_frame_copy_props 頼みにせず明示的に移す。
-          outFrame->time_base = raw->time_base;
-          sws_scale(swsContext, raw->data, raw->linesize, 0, raw->height,
-                    outFrame->data, outFrame->linesize);
+          outFrame->format = AV_PIX_FMT_YUV420P;
+          outFrame->width = raw->width;
+          outFrame->height = raw->height;
+          if (av_frame_get_buffer(outFrame, 0) < 0) {
+            spdlog::error("av_frame_get_buffer for conversion failed");
+            av_frame_free(&outFrame);
+          } else {
+            av_frame_copy_props(outFrame, raw);
+            // 下流は time_base が有効である前提で PTS を時刻に直す。
+            // av_frame_copy_props 頼みにせず明示的に移す。
+            outFrame->time_base = raw->time_base;
+            sws_scale(swsContext, raw->data, raw->linesize, 0, raw->height,
+                      outFrame->data, outFrame->linesize);
+          }
         }
       }
-    }
-    if (outFrame == nullptr) {
+      if (outFrame == nullptr) {
+        av_frame_free(&raw);
+        continue;
+      }
+    } else {
       outFrame = av_frame_clone(raw);
     }
     av_frame_free(&raw);
+    if (outFrame == nullptr) {
+      continue;
+    }
 
     if (detelecineMode.load(std::memory_order_relaxed) != DETELECINE_NEVER &&
         (AVPixelFormat)outFrame->format == AV_PIX_FMT_YUV420P) {
@@ -1316,9 +1356,15 @@ allocAudioFilterGraph(double tempo, int sampleRate, AVSampleFormat format,
   if (av_channel_layout_describe_bprint(&chLayout, &desc) < 0) {
     av_bprint_finalize(&desc, nullptr);
   } else {
+    const char *fmtName = av_get_sample_fmt_name(format);
+    if (!fmtName) {
+      av_bprint_finalize(&desc, nullptr);
+      avfilter_graph_free(&graph);
+      return nullptr;
+    }
     std::string args =
         fmt::format("sample_rate={}:sample_fmt={}:channel_layout={}",
-                    sampleRate, av_get_sample_fmt_name(format), desc.str);
+                    sampleRate, fmtName, desc.str);
     av_bprint_finalize(&desc, nullptr);
     if (avfilter_graph_create_filter(&abufferContext, abuffer, "af_in",
                                      args.c_str(), nullptr, graph) >= 0 &&
@@ -1404,6 +1450,12 @@ void audioDecoderThreadFunc(std::atomic<bool> &terminateFlag) {
   AVFilterContext *abufferContext = nullptr;
   AVFilterContext *abuffersinkContext = nullptr;
   AVFrame *filtFrame = av_frame_alloc();
+  if (filtFrame == nullptr) {
+    spdlog::error("av_frame_alloc for filtFrame failed");
+    av_frame_free(&frame);
+    avcodec_free_context(&audioCodecContext);
+    return;
+  }
 
   while (!terminateFlag) {
     // 主/副が切り替わったらそのストリーム用にデコーダを開き直す。積んである
@@ -1435,6 +1487,22 @@ void audioDecoderThreadFunc(std::atomic<bool> &terminateFlag) {
       }
       ppacket = audioPacketQueue.front();
       audioPacketQueue.pop_front();
+    }
+    // 待機中に主/副切替が起きた場合は旧デコーダへ新ストリームのパケットを
+    // 投入せず、デコーダを開き直してから処理する。
+    int currentWantIndex =
+        selectedAudioStreamIndex.load(std::memory_order_relaxed);
+    if (currentWantIndex != openedIndex) {
+      openedIndex = currentWantIndex;
+      openedStream = selectedAudioStream();
+      if (!openAudioDecoder(openedStream)) {
+        av_packet_free(&ppacket);
+        break;
+      }
+    }
+    if (ppacket->stream_index != openedStream->index) {
+      av_packet_free(&ppacket);
+      continue;
     }
     AVPacket &packet = *ppacket;
 
@@ -1510,14 +1578,18 @@ void audioDecoderThreadFunc(std::atomic<bool> &terminateFlag) {
               filtFrame->time_base = openedStream->time_base;
               AVFrame *cloneFrame = av_frame_clone(filtFrame);
               av_frame_unref(filtFrame);
-              std::lock_guard<std::mutex> lock(audioFrameMtx);
-              audioFrameQueue.push_back(cloneFrame);
+              if (cloneFrame != nullptr) {
+                std::lock_guard<std::mutex> lock(audioFrameMtx);
+                audioFrameQueue.push_back(cloneFrame);
+              }
             }
           }
         } else {
           AVFrame *cloneFrame = av_frame_clone(frame);
-          std::lock_guard<std::mutex> lock(audioFrameMtx);
-          audioFrameQueue.push_back(cloneFrame);
+          if (cloneFrame != nullptr) {
+            std::lock_guard<std::mutex> lock(audioFrameMtx);
+            audioFrameQueue.push_back(cloneFrame);
+          }
         }
       }
     }
@@ -1535,11 +1607,11 @@ void audioDecoderThreadFunc(std::atomic<bool> &terminateFlag) {
 }
 
 // decoder
-void decoderThreadFunc() {
+void decoderThreadFunc(uint64_t resetSeq) {
   spdlog::info("Decoder Thread started.");
   // 前回の再生の後片付け。reset() を呼んだ JS はこれが終わるのを待っている。
   resetInternal();
-  resetCompleted = true;
+  resetCompletedSeq.store(resetSeq, std::memory_order_release);
   AVFormatContext *formatContext = nullptr;
   AVIOContext *avioContext = nullptr;
   uint8_t *ibuf = nullptr;
@@ -1565,13 +1637,27 @@ void decoderThreadFunc() {
     // probe
     if (ibuf == nullptr) {
       ibuf = static_cast<uint8_t *>(av_malloc(ibufSize));
+      if (ibuf == nullptr) {
+        spdlog::error("av_malloc for probe buffer failed");
+        return;
+      }
     }
     if (avioContext == nullptr) {
       avioContext = avio_alloc_context(ibuf, ibufSize, 0, 0, &read_packet,
                                        nullptr, nullptr);
+      if (avioContext == nullptr) {
+        spdlog::error("avio_alloc_context failed");
+        av_free(ibuf);
+        return;
+      }
     }
     if (formatContext == nullptr) {
       formatContext = avformat_alloc_context();
+      if (formatContext == nullptr) {
+        spdlog::error("avformat_alloc_context failed");
+        releaseContexts();
+        return;
+      }
       formatContext->pb = avioContext;
       spdlog::debug("calling avformat_open_input");
 
@@ -1904,7 +1990,8 @@ void decoderThreadFunc() {
             changed = true;
           }
         }
-        if (changed && !captionCallback.isNull()) {
+        if (changed && ppacket->size > 0 &&
+            hasCaptionCallback.load(std::memory_order_relaxed)) {
           std::vector<uint8_t> buffer(ppacket->data,
                                       ppacket->data + ppacket->size);
           std::lock_guard<std::mutex> lock(captionDataMtx);
@@ -1927,7 +2014,8 @@ void decoderThreadFunc() {
           spdlog::debug("CaptionPacket received. size: {} data: [{}]",
                         ppacket->size, str);
         }
-        if (ppacket->size > 0 && !captionCallback.isNull()) {
+        if (ppacket->size > 0 &&
+            hasCaptionCallback.load(std::memory_order_relaxed)) {
           std::vector<uint8_t> buffer(ppacket->data,
                                       ppacket->data + ppacket->size);
           {
@@ -2064,8 +2152,13 @@ void initDecoder() {
   spdlog::info("Starting decoder thread.");
   decoderThread = std::thread([]() {
     while (true) {
-      resetedDecoder = false;
-      decoderThreadFunc();
+      uint64_t seq = resetRequestSeq.load(std::memory_order_acquire);
+      resetedDecoder.store(false, std::memory_order_release);
+      if (resetRequestSeq.load(std::memory_order_acquire) != seq) {
+        resetedDecoder.store(true, std::memory_order_release);
+        continue;
+      }
+      decoderThreadFunc(seq);
       // probe に失敗した場合 decoderThreadFunc() は即座に戻る。そのまま回すと
       // CPU を食い潰すので少し待ってから再挑戦する。
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -2201,7 +2294,7 @@ void decoderMainloop() {
 
   // reset() の後片付けが終わるまでは何も出さない。前番組のキューに残った音声を
   // AudioWorklet へ流してしまうと、reset() で捨てた意味がなくなる。
-  if (!resetCompleted.load()) {
+  if (!isResetCompleted()) {
     return;
   }
 
@@ -2477,7 +2570,7 @@ void decoderMainloop() {
       double ptsTime = pts * av_q2d(p.timeBase);
 
       auto data = emscripten::val(
-          emscripten::typed_memory_view<uint8_t>(buffer.size(), &buffer[0]));
+          emscripten::typed_memory_view<uint8_t>(buffer.size(), buffer.data()));
       if (p.isTtml) {
         // TTML(4K/8K)は PTS を持たず、表示時刻は TTML 内の begin/end で表現
         // される。pts には begin/end の起点(reference_start_time, Unix 秒。
@@ -2743,6 +2836,11 @@ static void downloadFile(const std::string &url) {
 
 void playFile(std::string url) {
   spdlog::info("playFile: {}", url);
+  std::lock_guard<std::mutex> lock(downloaderThreadMtx);
+  if (downloaderThread.joinable()) {
+    resetedDownloader = true;
+    downloaderThread.join();
+  }
   resetedDownloader = false;
   downloaderThread = std::thread([url = std::move(url)] { downloadFile(url); });
 }
