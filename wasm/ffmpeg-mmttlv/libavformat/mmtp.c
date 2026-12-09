@@ -19,7 +19,9 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "libavcodec/bytestream.h"
 #include "libavcodec/avcodec.h"
@@ -450,10 +452,14 @@ static int parse_mpu_extended_timestamp_descriptor(
         timescale_flag  = byte & 1;
 
         if (timescale_flag) {
+            uint32_t timescale;
             if (bytestream2_get_bytes_left(&ngbc) < 4)
                 return AVERROR_INVALIDDATA;
+            timescale = bytestream2_get_be32u(&ngbc);
+            if (timescale == 0 || timescale > INT_MAX)
+                return AVERROR_INVALIDDATA;
             stream->time_base.num = 1;
-            stream->time_base.den = bytestream2_get_be32u(&ngbc);
+            stream->time_base.den = (int)timescale;
         }
 
         if (pts_offset_type == 1) {
@@ -480,6 +486,10 @@ static int parse_mpu_extended_timestamp_descriptor(
             bytestream2_skip(&ngbc, (2 + 6) / 8);
             decoding_time_offset = bytestream2_get_be16u(&ngbc);
             num_of_au            = bytestream2_get_byteu(&ngbc);
+
+            if (bytestream2_get_bytes_left(&ngbc) <
+                (unsigned int)num_of_au * (pts_offset_type == 2 ? 4 : 2))
+                return AVERROR_INVALIDDATA;
 
             if (mpu_seq_num >= streams->last_sequence_number) {
                 for (i = 0; i < streams->num_ext_timestamp_descriptors; ++i)
@@ -740,25 +750,38 @@ static int parse_mh_short_event_descriptor(
         GetByteContext ngbc;
         bytestream2_init(&ngbc, gbc->buffer, descriptor_length);
 
-        bytestream2_get_buffer(&ngbc, language_code, 3);
+        if (bytestream2_get_bytes_left(&ngbc) < 4)
+            return AVERROR_INVALIDDATA;
+        bytestream2_get_bufferu(&ngbc, language_code, 3);
         language_code[3] = '\0';
 
-        event_name_length = bytestream2_get_byte(&ngbc);
+        event_name_length = bytestream2_get_byteu(&ngbc);
         if (bytestream2_get_bytes_left(&ngbc) < event_name_length)
             return AVERROR_INVALIDDATA;
-        event_name = av_strndup(ngbc.buffer, event_name_length);
+        event_name = av_strndup((const char *)ngbc.buffer, event_name_length);
+        if (event_name == NULL)
+            return AVERROR(ENOMEM);
         bytestream2_skipu(&ngbc, event_name_length);
 
-        av_dict_set(&ctx->program->metadata, "language", language_code, 0);
-        av_dict_set(&ctx->program->metadata, "title", event_name,
-                    AV_DICT_DONT_STRDUP_VAL);
-
-        text_length = bytestream2_get_be16u(&ngbc);
-        if (bytestream2_get_bytes_left(&ngbc) < text_length)
+        if (bytestream2_get_bytes_left(&ngbc) < 2) {
+            av_free(event_name);
             return AVERROR_INVALIDDATA;
-        text = av_strndup(ngbc.buffer, text_length);
+        }
+        text_length = bytestream2_get_be16u(&ngbc);
+        if (bytestream2_get_bytes_left(&ngbc) < text_length) {
+            av_free(event_name);
+            return AVERROR_INVALIDDATA;
+        }
+        text = av_strndup((const char *)ngbc.buffer, text_length);
+        if (text == NULL) {
+            av_free(event_name);
+            return AVERROR(ENOMEM);
+        }
         bytestream2_skipu(&ngbc, text_length);
 
+        av_dict_set(&ctx->program->metadata, "language", (const char *)language_code, 0);
+        av_dict_set(&ctx->program->metadata, "title", event_name,
+                    AV_DICT_DONT_STRDUP_VAL);
         av_dict_set(&ctx->program->metadata, "description", text,
                     AV_DICT_DONT_STRDUP_VAL);
     }
@@ -832,7 +855,7 @@ static int parse_mmt_package_table(MMTPContext *ctx, GetByteContext *gbc)
 
             struct Streams *stream = NULL;
 
-            struct MMTGeneralLocationInfo info;
+            struct MMTGeneralLocationInfo info = { 0 };
 
             if (bytestream2_get_bytes_left(&ngbc) < (8 + 32 + 8) / 8)
                 return AVERROR_INVALIDDATA;
@@ -859,6 +882,7 @@ static int parse_mmt_package_table(MMTPContext *ctx, GetByteContext *gbc)
                 if ((err = parse_mmt_general_location_info(&info, &ngbc)) < 0)
                     return err;
 
+            if (location_count > 0)
             switch (asset_type) {
             case MKTAG('h', 'e', 'v', '1'):
                 if (info.location_type != 0x00) return AVERROR_PATCHWELCOME;
@@ -933,7 +957,7 @@ static int parse_package_list_table(MMTPContext *ctx, GetByteContext *gbc)
         GetByteContext ngbc;
         bytestream2_init(&ngbc, gbc->buffer, length);
 
-        if (bytestream2_get_bytes_left(gbc) < 1)
+        if (bytestream2_get_bytes_left(&ngbc) < 1)
             return AVERROR_INVALIDDATA;
         num_of_package = bytestream2_get_byteu(&ngbc);
 
@@ -981,7 +1005,9 @@ static int parse_mh_eit_table(MMTPContext *ctx, GetByteContext *gbc)
         while (bytestream2_get_bytes_left(&ngbc) > 0) {
             uint16_t descriptors_loop_length;
 
-            bytestream2_skip(&ngbc, (16 + 40 + 24) / 8);
+            if (bytestream2_get_bytes_left(&ngbc) < (16 + 40 + 24 + 16) / 8)
+                return AVERROR_INVALIDDATA;
+            bytestream2_skipu(&ngbc, (16 + 40 + 24) / 8);
             descriptors_loop_length =
                 bytestream2_get_be16u(&ngbc) & 0b0000111111111111;
 
@@ -1046,7 +1072,7 @@ static int parse_pa_message(MMTPContext *ctx, GetByteContext *gbc)
         GetByteContext ngbc;
         bytestream2_init(&ngbc, gbc->buffer, length);
 
-        if (bytestream2_get_bytes_left(gbc) < 1)
+        if (bytestream2_get_bytes_left(&ngbc) < 1)
             return AVERROR_INVALIDDATA;
         num_of_tables = bytestream2_get_byteu(&ngbc);
 
@@ -1129,14 +1155,23 @@ struct FragmentAssembler {
 static int
 append_data(struct FragmentAssembler *ctx, const uint8_t *data, uint32_t size)
 {
-    if (ctx->size + size > UINT32_MAX) return AVERROR(EOVERFLOW);
-    if (ctx->cap < ctx->size + size) {
+    size_t needed;
+    if (size > (uint32_t)INT_MAX || ctx->size > (size_t)INT_MAX - size)
+        return AVERROR(EOVERFLOW);
+    needed = ctx->size + size;
+    if (ctx->cap < needed) {
         void   *new_data;
-        size_t new_cap = ctx->cap == 0 ? 1024 : ctx->cap * 2;
-        while (new_cap < ctx->size + size) new_cap *= 2;
+        size_t new_cap = ctx->cap == 0 ? 1024 : ctx->cap;
+        while (new_cap < needed) {
+            if (new_cap > SIZE_MAX / 2) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2;
+        }
 
         new_data = av_realloc(ctx->data, new_cap);
-        if (new_data == NULL) return AVERROR(errno);
+        if (new_data == NULL) return AVERROR(ENOMEM);
         ctx->data = new_data;
         ctx->cap  = new_cap;
     }
@@ -1184,8 +1219,9 @@ static int assemble_fragment(
         return parser(opaque, &gbc);
     case FIRST_FRAGMENT:
         if (ctx->state == IN_FRAGMENT) return AVERROR_INVALIDDATA;
+        if ((err = append_data(ctx, data, size)) < 0) return err;
         ctx->state = IN_FRAGMENT;
-        return append_data(ctx, data, size);
+        return 0;
     case MIDDLE_FRAGMENT:
         if (ctx->state == SKIP) {
             av_log(opaque->s, AV_LOG_VERBOSE, "Drop packet %u\n", seq_num);
@@ -1199,7 +1235,11 @@ static int assemble_fragment(
             return 0;
         }
         if (ctx->state != IN_FRAGMENT) return AVERROR_INVALIDDATA;
-        if ((err = append_data(ctx, data, size)) < 0) return err;
+        if ((err = append_data(ctx, data, size)) < 0) {
+            ctx->size  = 0;
+            ctx->state = SKIP;
+            return err;
+        }
 
         bytestream2_init(&gbc, ctx->data, ctx->size);
         err = parser(opaque, &gbc);
@@ -1238,7 +1278,7 @@ static int parse_signalling_messages(
 
     struct FragmentAssembler *assembler = find_or_allocate_assembler(
         ctx, ctx->current_pid);
-    if (assembler == NULL) return AVERROR(errno);
+    if (assembler == NULL) return AVERROR(ENOMEM);
 
     if (bytestream2_get_bytes_left(gbc) < (2 + 4 + 1 + 1 + 8) / 8)
         return AVERROR_INVALIDDATA;
@@ -1305,6 +1345,8 @@ static int fill_pts_dts(struct Streams *s)
     }
 
     if (desc == NULL || ext_desc == NULL) return FFERROR_REDO;
+    if (s->stream->time_base.num <= 0 || s->stream->time_base.den <= 0)
+        return AVERROR_INVALIDDATA;
     ptime = av_rescale(desc->presentation_time, s->stream->time_base.den,
                        1000000ll * s->stream->time_base.num);
 
@@ -1331,7 +1373,11 @@ static int emit_closed_caption_mfu(MMTPContext *ctx, struct Streams *st,
     int      err;
     bool     length_ext_flag, subsample_info_list_flag;
 
-    av_assert0(ctx->pkt != NULL);
+    if (ctx->pkt == NULL || ctx->pkt->data != NULL) {
+        av_log(ctx->s, AV_LOG_WARNING,
+               "Dropping closed caption MFU because output packet slot is busy\n");
+        return 0;
+    }
 
     if (bytestream2_get_bytes_left(gbc) < (8 + 8 + 8 + 8 + 4 + 1 + 1 + 2) / 8)
         return AVERROR_INVALIDDATA;
@@ -1422,6 +1468,9 @@ emit_packet(MMTPContext *ctx, struct Streams *st, uint8_t *data, int size)
             &out_data, &out_size,
             data, size
         );
+        if (consumed <= 0 || consumed > size)
+            return AVERROR_INVALIDDATA;
+        data += consumed;
         size -= consumed;
 
         if (out_data == NULL) {
@@ -1429,7 +1478,11 @@ emit_packet(MMTPContext *ctx, struct Streams *st, uint8_t *data, int size)
         }
         st->parser->fetch_timestamp = true;
 
-        av_assert0(ctx->pkt->data == NULL);
+        if (ctx->pkt == NULL || ctx->pkt->data != NULL) {
+            av_log(ctx->s, AV_LOG_WARNING,
+                   "Dropping extra parsed packet because output packet slot is busy\n");
+            continue;
+        }
         ctx->pkt->data = (uint8_t *) out_data;
         ctx->pkt->size = out_size;
 
@@ -1457,8 +1510,11 @@ static int consume_mfu(MMTPContext *ctx, GetByteContext *gbc)
 
     switch (st->stream->codecpar->codec_id) {
     case AV_CODEC_ID_HEVC:
-        size = bytestream2_get_be32(gbc);
+        if (bytestream2_get_bytes_left(gbc) < 4) return AVERROR_INVALIDDATA;
+        size = bytestream2_get_be32u(gbc);
         if (size != bytestream2_get_bytes_left(gbc)) return AVERROR_INVALIDDATA;
+        if (size > (unsigned int)INT_MAX - 3 - AV_INPUT_BUFFER_PADDING_SIZE)
+            return AVERROR(EOVERFLOW);
         // Parsers may read up to AV_INPUT_BUFFER_PADDING_SIZE past the end.
         if ((buf = av_malloc(size + 3 + AV_INPUT_BUFFER_PADDING_SIZE)) == NULL)
             return AVERROR(ENOMEM);
@@ -1531,7 +1587,7 @@ static int parse_mpu(MMTPContext *ctx, uint32_t seq_num, GetByteContext *gbc)
         return 0;
 
     assembler = find_or_allocate_assembler(ctx, ctx->current_pid);
-    if (assembler == NULL) return AVERROR(errno);
+    if (assembler == NULL) return AVERROR(ENOMEM);
 
     if (bytestream2_get_bytes_left(gbc) < (16 + 4 + 1 + 2 + 1 + 8 + 32) / 8)
         return AVERROR_INVALIDDATA;
@@ -1584,7 +1640,9 @@ static int parse_mpu(MMTPContext *ctx, uint32_t seq_num, GetByteContext *gbc)
     if (timed_flag) {
         if (aggregation_flag) {
             while (bytestream2_get_bytes_left(gbc) > 0) {
-                length = bytestream2_get_be16(gbc);
+                if (bytestream2_get_bytes_left(gbc) < 2)
+                    return AVERROR_INVALIDDATA;
+                length = bytestream2_get_be16u(gbc);
                 if (bytestream2_get_bytes_left(gbc) < length)
                     return AVERROR_INVALIDDATA;
                 {
@@ -1604,7 +1662,9 @@ static int parse_mpu(MMTPContext *ctx, uint32_t seq_num, GetByteContext *gbc)
     } else {
         if (aggregation_flag) {
             while (bytestream2_get_bytes_left(gbc) > 0) {
-                length = bytestream2_get_be16(gbc);
+                if (bytestream2_get_bytes_left(gbc) < 2)
+                    return AVERROR_INVALIDDATA;
+                length = bytestream2_get_be16u(gbc);
                 if (bytestream2_get_bytes_left(gbc) < length)
                     return AVERROR_INVALIDDATA;
                 {
@@ -1698,6 +1758,9 @@ void ff_mmtp_reset_state(MMTPContext *ctx)
     struct Streams           *streams;
     struct FragmentAssembler *assembler;
 
+    if (ctx == NULL)
+        return;
+
     for (assembler = ctx->assembler;
          assembler != NULL; assembler = assembler->next) {
         assembler->state = INIT;
@@ -1719,6 +1782,9 @@ void ff_mmtp_parse_close(MMTPContext *ctx)
 {
     struct FragmentAssembler *ass;
     struct Streams           *streams;
+
+    if (ctx == NULL)
+        return;
 
     for (ass = ctx->assembler; ass != NULL;) {
         struct FragmentAssembler *next = ass->next;
