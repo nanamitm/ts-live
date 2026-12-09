@@ -118,9 +118,8 @@ emscripten::val grabFirstFrame(size_t size) {
     // 最初の1フレームだけ取得(上限付きループで破損入力の無限ループを防ぐ)
     AVPacket *ppacket = av_packet_alloc();
     if (ppacket) {
-      for (int count = 0;
-           count < MAX_READ_PACKETS &&
-           av_read_frame(formatContext, ppacket) == 0;
+      for (int count = 0; count < MAX_READ_PACKETS &&
+                          av_read_frame(formatContext, ppacket) == 0;
            ++count) {
         if (ppacket->stream_index == stream->index &&
             avcodec_send_packet(codecContext, ppacket) == 0) {
