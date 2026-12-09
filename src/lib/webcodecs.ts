@@ -15,7 +15,7 @@ const HEVC_FALLBACK_LEVEL = 153 // 5.1 (BS4K で実績のある値)
 const H264_FALLBACK_PROFILE = 100 // High
 const H264_FALLBACK_LEVEL = 40 // 4.0
 
-const hex2 = (v: number) => v.toString(16).padStart(2, '0').toUpperCase()
+const hex2 = (v: number) => (v & 0xff).toString(16).padStart(2, '0').toUpperCase()
 
 export const buildWebCodecsConfig = (
   info: VideoStreamInfo
@@ -47,14 +47,18 @@ export const buildWebCodecsConfig = (
     // 直後に Decoding error になる。
     const profile = info.profile > 0 ? info.profile : H264_FALLBACK_PROFILE
     const level = info.level > 0 ? info.level : H264_FALLBACK_LEVEL
+    const profileIdc = profile & 0xff
+    const isConstrained = (profile & 0x200) !== 0
     const prefix =
-      profile === 66
-        ? '42C0' // Baseline
-        : profile === 77
+      profileIdc === 66
+        ? isConstrained
+          ? '42E0' // Constrained Baseline
+          : '42C0' // Baseline
+        : profileIdc === 77
         ? '4D40' // Main
-        : profile === 100
+        : profileIdc === 100
         ? '6400' // High
-        : hex2(profile) + '00'
+        : hex2(profileIdc) + '00'
     return withSize({ codec: `avc1.${prefix}${hex2(level)}` })
   }
 

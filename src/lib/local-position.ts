@@ -7,7 +7,7 @@ export class LocalPositionEstimator {
   constructor(duration?: number) {
     // 0 や負値は「解析したが総時間が取れなかった」。位置が一切進まなくなる
     // より、従来どおりの推定を出したほうが役に立つ。
-    this.duration = duration !== undefined && duration > 0 ? duration : undefined
+    this.duration = duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined
   }
 
   private lastTime: number | null = null

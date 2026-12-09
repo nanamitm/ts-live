@@ -9,6 +9,9 @@ class AudioFeederProcessor extends AudioWorkletProcessor {
     super(...args)
     this.port.onmessage = e => {
       if (e.data.type === 'feed') {
+        if (!e.data.buffer0 || e.data.buffer0.length === 0) {
+          return
+        }
         this.buffers0.push(e.data.buffer0)
         this.buffers1.push(e.data.buffer1)
         this.bufferedSamples += e.data.buffer0.length
@@ -38,67 +41,45 @@ class AudioFeederProcessor extends AudioWorkletProcessor {
     }
     this.started = true
 
-    const buffer0 = this.buffers0[0]
-    const buffer1 = this.buffers1[0]
-
-    if (buffer0.length - this.currentBufferReadSize > output[0].length) {
-      output[0].set(
-        buffer0.subarray(
-          this.currentBufferReadSize,
-          this.currentBufferReadSize + output[0].length
-        )
-      )
-      output[1].set(
-        buffer1.subarray(
-          this.currentBufferReadSize,
-          this.currentBufferReadSize + output[0].length
-        )
-      )
-      this.currentBufferReadSize += output[0].length
-      this.bufferedSamples -= output[0].length
-    } else {
-      const copySize = buffer0.length - this.currentBufferReadSize
-      output[0].set(
-        buffer0.subarray(
-          this.currentBufferReadSize,
-          this.currentBufferReadSize + copySize
-        )
-      )
-      output[1].set(
-        buffer1.subarray(
-          this.currentBufferReadSize,
-          this.currentBufferReadSize + copySize
-        )
-      )
-      this.bufferedSamples -= copySize
-      this.currentBufferReadSize = 0
-      if (output[0].length > copySize) {
-        if (this.buffers0.length > 1) {
-          // 次のバッファから残りを詰める。読み進めた位置は「次のバッファから
-          // 取り出した長さ」であって copySize ではない (ここを取り違えると
-          // バッファ境界のたびにサンプルが飛ぶ/重複してノイズになる)。
-          const need = output[0].length - copySize
-          const take = Math.min(need, this.buffers0[1].length)
-          output[0].set(this.buffers0[1].subarray(0, take), copySize)
-          output[1].set(this.buffers1[1].subarray(0, take), copySize)
-          this.bufferedSamples -= take
-          this.currentBufferReadSize = take
-          if (take < need) {
-            output[0].fill(0, copySize + take)
-            output[1].fill(0, copySize + take)
-          }
-          this.buffers0.shift()
-          this.buffers1.shift()
-        } else {
-          output[0].fill(0, copySize)
-          output[1].fill(0, copySize)
-          this.buffers0.shift()
-          this.buffers1.shift()
-        }
-      } else {
+    const outLen = output[0].length
+    let written = 0
+    while (written < outLen && this.buffers0.length > 0) {
+      const buffer0 = this.buffers0[0]
+      const buffer1 = this.buffers1[0]
+      const available = buffer0.length - this.currentBufferReadSize
+      if (available <= 0) {
         this.buffers0.shift()
         this.buffers1.shift()
+        this.currentBufferReadSize = 0
+        continue
       }
+      const take = Math.min(outLen - written, available)
+      output[0].set(
+        buffer0.subarray(
+          this.currentBufferReadSize,
+          this.currentBufferReadSize + take
+        ),
+        written
+      )
+      output[1].set(
+        buffer1.subarray(
+          this.currentBufferReadSize,
+          this.currentBufferReadSize + take
+        ),
+        written
+      )
+      written += take
+      this.currentBufferReadSize += take
+      this.bufferedSamples -= take
+      if (this.currentBufferReadSize >= buffer0.length) {
+        this.buffers0.shift()
+        this.buffers1.shift()
+        this.currentBufferReadSize = 0
+      }
+    }
+    if (written < outLen) {
+      output[0].fill(0, written)
+      output[1].fill(0, written)
     }
     if (this.processCallCount++ % 20 == 0) {
       this.port.postMessage(this.bufferedSamples)
