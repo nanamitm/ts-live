@@ -726,6 +726,8 @@ std::atomic<bool> resetCompleted{true};
 
 bool isResetCompleted() { return resetCompleted.load(); }
 
+static void resetSwr();
+
 void reset() {
   spdlog::debug("reset()");
   resetCompleted = false;
@@ -736,6 +738,8 @@ void reset() {
   // reset() は JS からメインスレッドで呼ばれるのでここで捨ててよい
   // (resetInternal() はデコードスレッド側なので EM_ASM の実行先がちがう)。
   clearAudioSamples();
+  // swr 内部バッファに残っている前ストリームのサンプルも破棄する。
+  resetSwr();
   // 次の再生はPTSが飛ぶので、再生時刻の積算基準も捨てる (resetInternal() では
   // なくここで触るのは、あちらがデコードスレッド側でこれらがメインスレッドの
   // 変数のため)。
@@ -1070,7 +1074,8 @@ static int dropUndisplayedVideoFrames(double playTime) {
     return 0;
   }
   for (const AVFrame *frame : videoFrameQueue) {
-    if (frame->pts * av_q2d(frame->time_base) >= playTime) {
+    if (frame->pts == AV_NOPTS_VALUE ||
+        frame->pts * av_q2d(frame->time_base) >= playTime) {
       // まだ表示時刻前のフレームがある = メインループは追いついている
       return 0;
     }
@@ -1260,7 +1265,7 @@ void videoConvertThreadFunc(std::atomic<bool> &terminateFlag) {
     // あるが、表示はしない (テレシネ検出の後で捨てるのは prev/cur の並びを
     // 崩さないため)。
     double skipUntil = videoSkipUntilPtsTime.load(std::memory_order_relaxed);
-    if (skipUntil >= 0) {
+    if (skipUntil >= 0 && outFrame->pts != AV_NOPTS_VALUE) {
       double ptsTime = outFrame->pts * av_q2d(outFrame->time_base);
       // 10 秒以上離れているのは追いかけ遅れではなく PTS の不連続なので、
       // 目印を捨てる (さもないと二度と表示できなくなる)。
@@ -1447,6 +1452,9 @@ void audioDecoderThreadFunc(std::atomic<bool> &terminateFlag) {
                     av_q2d(openedStream->time_base), frameBufSize(frame, 0),
                     frameBufSize(frame, 1), frame->nb_samples,
                     frame->ch_layout.nb_channels);
+      if (frame->pts == AV_NOPTS_VALUE) {
+        frame->pts = frame->best_effort_timestamp;
+      }
       frame->time_base = openedStream->time_base;
       // 映像と同じ理由で、時刻が計算できないフレームは積まない。
       if (frame->time_base.den == 0 || frame->time_base.num == 0) {
@@ -2074,29 +2082,43 @@ void initDecoder() {
 SwrContext *swr = nullptr;
 uint8_t *swrOutput[2] = {nullptr, nullptr};
 int swrOutputSize = 0;
-int channel_layout = 0;
+AVChannelLayout swrChannelLayout = {};
 int sample_rate = 0;
 // swr を構成したときの入力サンプル形式。以前は FLTP 決め打ちで、実際の
 // frame->format と食い違うと変換結果が壊れていた。
 AVSampleFormat swrInputFormat = AV_SAMPLE_FMT_NONE;
+static constexpr int AUDIO_WORKLET_SAMPLE_RATE = 48000;
+
+static void resetSwr() {
+  if (swr) {
+    swr_free(&swr);
+  }
+  av_channel_layout_uninit(&swrChannelLayout);
+  sample_rate = 0;
+  swrInputFormat = AV_SAMPLE_FMT_NONE;
+}
 
 // 現在再生中の音声 PTS(秒)の推定値。AudioWorklet に積まれている未再生ぶんを
-// フレームの PTS から引く。sample_rate が取れないときはフレームの PTS をその
-// まま返す (0除算回避)。
+// フレームの PTS から引く。AudioWorklet は 48000Hz 固定のため分母も 48000
+// 固定。
 static double estimateAudioPlayTime(const AVFrame *audioFrame,
                                     int bufferedSamples) {
-  double audioPtsTime = audioFrame->pts * av_q2d(audioFrame->time_base);
-  int sampleRate = currentAudioSampleRate.load(std::memory_order_relaxed);
-  if (sampleRate <= 0) {
-    return audioPtsTime;
+  if (audioFrame->pts == AV_NOPTS_VALUE || audioFrame->time_base.den == 0 ||
+      audioFrame->time_base.num == 0) {
+    return -1.0;
   }
+  double audioPtsTime = audioFrame->pts * av_q2d(audioFrame->time_base);
   // 倍速中はサンプル 1 つが tempo 倍のメディア時間に相当する。
   double tempo = currentAudioTempo.load(std::memory_order_relaxed);
-  return audioPtsTime - (double)bufferedSamples * tempo / sampleRate;
+  return audioPtsTime -
+         (double)bufferedSamples * tempo / AUDIO_WORKLET_SAMPLE_RATE;
 }
 
 // 再生時刻を PTS の進みぶんだけ進める。メインスレッドからのみ呼ぶ。
 static void advancePlaybackTime(double ptsTimeSec) {
+  if (!std::isfinite(ptsTimeSec) || ptsTimeSec < 0 || ptsTimeSec > 1e12) {
+    return;
+  }
   int64_t ptsTime = (int64_t)(ptsTimeSec * 1000);
   if (currentPlaybackPtsTime < 0 || currentPlaybackPtsTime < ptsTime - 1000 ||
       currentPlaybackPtsTime > ptsTime + 1000) {
@@ -2125,9 +2147,10 @@ static double smoothAudioPlayTime(double measured) {
     smoothedAudioPlayTimeAt = now;
     return smoothedAudioPlayTime;
   }
-  double predicted =
-      smoothedAudioPlayTime +
+  double tempo = currentAudioTempo.load(std::memory_order_relaxed);
+  double elapsed =
       std::chrono::duration<double>(now - smoothedAudioPlayTimeAt).count();
+  double predicted = smoothedAudioPlayTime + elapsed * tempo;
   smoothedAudioPlayTimeAt = now;
   if (predicted > measured - 0.5 && predicted < measured + 0.5) {
     smoothedAudioPlayTime = predicted * 0.9 + measured * 0.1;
@@ -2293,10 +2316,13 @@ void decoderMainloop() {
   // TODO: クロック一回転したときの処理
   double estimatedAudioPlayTime = -1.0;
   if (audioFrame) {
-    estimatedAudioPlayTime = smoothAudioPlayTime(
-        estimateAudioPlayTime(audioFrame, currentBufferedAudioSamples));
+    double rawAudioPlayTime =
+        estimateAudioPlayTime(audioFrame, currentBufferedAudioSamples);
+    if (rawAudioPlayTime >= 0) {
+      estimatedAudioPlayTime = smoothAudioPlayTime(rawAudioPlayTime);
+    }
   }
-  if (audioFrame &&
+  if (audioFrame && estimatedAudioPlayTime >= 0 &&
       currentAudioSampleRate.load(std::memory_order_relaxed) > 0) {
     currentAudioPlaybackTime.store(estimatedAudioPlayTime,
                                    std::memory_order_relaxed);
@@ -2485,10 +2511,12 @@ void decoderMainloop() {
 
     const int inChannels = frame->ch_layout.nb_channels;
     const AVSampleFormat inFormat = (AVSampleFormat)frame->format;
-    // AudioWorklet へそのまま渡せるのは「2ch のプレーナ float」だけ。それ以外
-    // (22.2ch や 5.1ch、パック形式) は swresample でステレオ FLTP へ変換する。
-    const bool directFeed =
-        inChannels == 2 && inFormat == AV_SAMPLE_FMT_FLTP && frame->data[1];
+    // AudioWorklet へそのまま渡せるのは「48kHz / 2ch のプレーナ float」だけ。
+    // それ以外 (44.1kHz 等や 22.2ch/5.1ch、パック形式) は swresample
+    // で変換する。
+    const bool directFeed = frame->sample_rate == AUDIO_WORKLET_SAMPLE_RATE &&
+                            inChannels == 2 && inFormat == AV_SAMPLE_FMT_FLTP &&
+                            frame->data[1];
 
     if (frame->sample_rate <= 0 || inChannels <= 0) {
       spdlog::warn("skip audio frame: sample_rate:{} channels:{}",
@@ -2502,65 +2530,68 @@ void decoderMainloop() {
     const int tempoDiv =
         audioTempoDivisor(currentAudioTempo.load(std::memory_order_relaxed));
     if (tempoDiv > 1) {
+      int outSamples =
+          (int)av_rescale_rnd(frame->nb_samples, AUDIO_WORKLET_SAMPLE_RATE,
+                              frame->sample_rate, AV_ROUND_UP);
       static std::vector<float> silence;
-      if ((int)silence.size() < frame->nb_samples) {
-        silence.assign(frame->nb_samples, 0.0f);
+      if ((int)silence.size() < outSamples) {
+        silence.assign(outSamples, 0.0f);
       }
       for (int i = 0; i < tempoDiv; i++) {
-        feedAudioData(silence.data(), silence.data(), frame->nb_samples);
+        feedAudioData(silence.data(), silence.data(), outSamples);
       }
       av_frame_free(&frame);
       continue;
     }
 
     if (!directFeed) {
-      if (!swr || channel_layout != inChannels ||
+      AVChannelLayout inLayout = {};
+      if (frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+        // レイアウトが未指定のままだと swr_init が失敗する。チャンネル数から
+        // 既定のレイアウトを当てる。
+        av_channel_layout_default(&inLayout, inChannels);
+      } else {
+        av_channel_layout_copy(&inLayout, &frame->ch_layout);
+      }
+      if (!swr ||
+          av_channel_layout_compare(&swrChannelLayout, &inLayout) != 0 ||
           sample_rate != frame->sample_rate || swrInputFormat != inFormat) {
         const char *fromName = av_get_sample_fmt_name(swrInputFormat);
         const char *toName = av_get_sample_fmt_name(inFormat);
         spdlog::info("SWR {}: sample_rate:{}->{} channels:{}->{} format:{}->{}",
                      swr ? "Changed" : "Initialized", sample_rate,
-                     frame->sample_rate, channel_layout, inChannels,
-                     fromName ? fromName : "none", toName ? toName : "none");
-        swr_free(&swr);
-        channel_layout = 0;
-        sample_rate = 0;
-        swrInputFormat = AV_SAMPLE_FMT_NONE;
+                     frame->sample_rate, swrChannelLayout.nb_channels,
+                     inChannels, fromName ? fromName : "none",
+                     toName ? toName : "none");
+        resetSwr();
 
         AVChannelLayout outLayout = AV_CHANNEL_LAYOUT_STEREO;
-        AVChannelLayout inLayout;
-        if (frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
-          // レイアウトが未指定のままだと swr_init が失敗する。チャンネル数から
-          // 既定のレイアウトを当てる。
-          av_channel_layout_default(&inLayout, inChannels);
-        } else {
-          av_channel_layout_copy(&inLayout, &frame->ch_layout);
-        }
         int ret =
             swr_alloc_set_opts2(&swr,       // we're allocating a new context
                                 &outLayout, // out_ch_layout (downmix to stereo)
-                                AV_SAMPLE_FMT_FLTP, // out_sample_fmt
-                                48000,              // out_sample_rate
-                                &inLayout,          // in_ch_layout
-                                inFormat,           // in_sample_fmt
-                                frame->sample_rate, // in_sample_rate
-                                0,                  // log_offset
-                                nullptr);           // log_ctx
-        av_channel_layout_uninit(&inLayout);
+                                AV_SAMPLE_FMT_FLTP,        // out_sample_fmt
+                                AUDIO_WORKLET_SAMPLE_RATE, // out_sample_rate
+                                &inLayout,                 // in_ch_layout
+                                inFormat,                  // in_sample_fmt
+                                frame->sample_rate,        // in_sample_rate
+                                0,                         // log_offset
+                                nullptr);                  // log_ctx
         if (ret >= 0) {
           ret = swr_init(swr);
         }
         if (ret < 0) {
           // 初期化に失敗したまま変換すると、そのまま雑音を再生してしまう。
           spdlog::error("swr init failed: {} {}", ret, av_err2str(ret));
-          swr_free(&swr);
+          av_channel_layout_uninit(&inLayout);
+          resetSwr();
           av_frame_free(&frame);
           continue;
         }
-        channel_layout = inChannels;
+        av_channel_layout_copy(&swrChannelLayout, &inLayout);
         sample_rate = frame->sample_rate;
         swrInputFormat = inFormat;
       }
+      av_channel_layout_uninit(&inLayout);
 
       int out_samples = (int)av_rescale_rnd(
           swr_get_delay(swr, frame->sample_rate) + frame->nb_samples, 48000,
@@ -2603,10 +2634,7 @@ void decoderMainloop() {
     } else {
       if (swr) {
         spdlog::info("swr free (now 2ch audio).");
-        swr_free(&swr);
-        channel_layout = 0;
-        sample_rate = 0;
-        swrInputFormat = AV_SAMPLE_FMT_NONE;
+        resetSwr();
       }
       feedAudioData(reinterpret_cast<float *>(frame->data[0]),
                     reinterpret_cast<float *>(frame->data[1]),
