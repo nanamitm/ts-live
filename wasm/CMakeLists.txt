@@ -143,6 +143,8 @@ ExternalProject_Add(
   #  - 字幕アセットの TMD と reference_start_time をストリームのメタデータ
   #    (arib_tmd / arib_reference_start_time)に出す
   #    (TTML の begin/end を再生時刻に合わせるため)
+  #  - 字幕アセットの subtitle_tag をメタデータ(arib_subtitle_tag)に出す
+  #    (既定の字幕 0x30 / 文字スーパー 0x38 以外のアセットを選別するため)
   # ffmpeg-mmttlv/ のソースを変更したときは、次の再ビルドに反映されるよう
   # ${FFMPEG_PREFIX}/src/ffmpeg-stamp/ を消してから再ビルドする。
   PATCH_COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/install-ffmpeg-mmttlv.sh

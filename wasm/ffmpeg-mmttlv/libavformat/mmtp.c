@@ -568,14 +568,13 @@ parse_additional_arib_subtitle_info(AVStream *stream, GetByteContext *gbc)
     bool    start_mpu_sequence_number_flag;
     char    language_code[4];
     char    value[32];
-    uint8_t subtitle_format, tmd, resolution, byte;
+    uint8_t subtitle_tag, subtitle_format, tmd, resolution, byte;
     int     err;
 
     if (bytestream2_get_bytes_left(gbc) <
         (8 + 4 + 1 + 3 + 24 + 2 + 4 + 2 + 4 + 4 + 4 + 4) / 8)
         return AVERROR_INVALIDDATA;
-    // skip: subtitle_tag
-    bytestream2_skipu(gbc, 1);
+    subtitle_tag                   = bytestream2_get_byteu(gbc);
     start_mpu_sequence_number_flag = (bytestream2_get_byteu(gbc) >> 3) & 1;
     bytestream2_get_bufferu(gbc, language_code, 3);
     language_code[3] = '\0';
@@ -596,6 +595,14 @@ parse_additional_arib_subtitle_info(AVStream *stream, GetByteContext *gbc)
         break;
     }
 
+    /*
+     * subtitle_tag tells the components apart: 0x30 is the default caption
+     * and 0x38 the default superimpose. A service may also send the same
+     * caption in other tags (with another plane), which the player can skip.
+     */
+    snprintf(value, sizeof(value), "%d", subtitle_tag);
+    if ((err = av_dict_set(&stream->metadata, "arib_subtitle_tag", value, 0)) < 0)
+        return err;
     /*
      * The caption timing of ARIB-TTML (ARIB STD-B60 Table 7-74, ARIB TR-B39
      * 8.5.9.1) for the player: begin/end count from reference_start_time when

@@ -1608,6 +1608,40 @@ void audioDecoderThreadFunc(std::atomic<bool> &terminateFlag) {
   }
 }
 
+// 4K/8K の字幕アセットの subtitle_tag(FFmpeg のパッチがメタデータ
+// arib_subtitle_tag に出す)。無ければ -1。
+static int ttmlSubtitleTag(const AVStream *stream) {
+  if (stream->codecpar->codec_id != AV_CODEC_ID_TTML) {
+    return -1;
+  }
+  const AVDictionaryEntry *e =
+      av_dict_get(stream->metadata, "arib_subtitle_tag", nullptr, 0);
+  return e ? atoi(e->value) : -1;
+}
+
+static bool isDefaultSubtitleTag(int tag) {
+  // 既定の字幕本文(0x30)と文字スーパー(0x38)。
+  return tag == 0x30 || tag == 0x38;
+}
+
+// 既定以外の字幕アセットを捨てるか。同じ字幕を別の画面サイズで別アセット
+// (0x31 など)にも送る放送があり、両方描くと同じ字幕が重なる。2K で
+// tsreadex が 0x30/0x38 だけを選ぶのと同じにする。ただし既定のアセットが
+// 無い放送では字幕が消えないよう、既定のアセットがあるときだけ捨てる。
+static bool isAlternateTtmlStream(const AVFormatContext *formatContext,
+                                  const AVStream *stream) {
+  int tag = ttmlSubtitleTag(stream);
+  if (tag < 0 || isDefaultSubtitleTag(tag)) {
+    return false;
+  }
+  for (unsigned int i = 0; i < formatContext->nb_streams; i++) {
+    if (isDefaultSubtitleTag(ttmlSubtitleTag(formatContext->streams[i]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // decoder
 void decoderThreadFunc(uint64_t resetSeq) {
   spdlog::info("Decoder Thread started.");
@@ -1934,6 +1968,11 @@ void decoderThreadFunc(uint64_t resetSeq) {
         pktCapStream->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE &&
         (pktCapStream->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION ||
          pktCapStream->codecpar->codec_id == AV_CODEC_ID_TTML);
+    if (pktIsCaption && isAlternateTtmlStream(formatContext, pktCapStream)) {
+      spdlog::debug("Skip alternate subtitle asset index:{} tag:{:#x}",
+                    pktCapStream->index, ttmlSubtitleTag(pktCapStream));
+      pktIsCaption = false;
+    }
     if (pktIsCaption) {
       bool pktIsTtml = pktCapStream->codecpar->codec_id == AV_CODEC_ID_TTML;
       if (captionStream != pktCapStream) {
