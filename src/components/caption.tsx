@@ -108,6 +108,31 @@ type ShownTtml = {
   at: number
 }
 
+// TTML 字幕ストリーム 1 本ぶんの状態。字幕本文と文字スーパーは別の字幕アセット
+// (別ストリーム)で届くので、時刻合わせ・予約・表示をストリームごとに持つ。
+type TtmlTrack = {
+  // 時刻合わせの状態(reference_start_time が無いときに使う)。
+  clock: TtmlClock
+  // 表示/消去の予約(setTimeout)。
+  timers: Array<ReturnType<typeof setTimeout>>
+  // 世代トークン。各文書に単調増加 id を振り、表示中の id を追跡する。
+  seq: number
+  shownId: number
+  // いま出ている文書。外字のグリフが後から届いたときや OFF→ON で描き直す。
+  shown: ShownTtml | null
+  // このストリームの描画先。表示用 canvas に合成する。
+  layer: HTMLCanvasElement
+}
+
+const newTtmlTrack = (): TtmlTrack => ({
+  clock: initialTtmlClock(),
+  timers: [],
+  seq: 0,
+  shownId: -1,
+  shown: null,
+  layer: document.createElement('canvas'),
+})
+
 const fontOf = (g: TtmlGlyph): string => {
   const family = g.style.fontFamily || 'sans-serif'
   const italic = g.style.fontStyle === 'italic' ? 'italic ' : ''
@@ -218,26 +243,70 @@ const Caption: React.FC<Props> = ({
   show,
   resetToken
 }) => {
-  const b24Ref = useRef<{ streamIndex: number; caption: B24Caption } | null>(null)
-  // TTML の時刻合わせの状態(reference_start_time が無いときに使う)と、
-  // 表示/消去の予約(setTimeout)一覧。service 切替時にまとめて解除する。
-  const ttmlClockRef = useRef<TtmlClock>(initialTtmlClock())
-  const ttmlTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([])
-  // 世代トークン。各文書に単調増加 id を振り、「今表示中の id」を追跡する。
-  // これにより、後続の文書に置き換わった古い文書の表示/消去タイマーが
-  // 現在の字幕を上書き・消去してしまうのを防ぐ(字幕が重なる/すぐ消える対策)。
-  const ttmlSeqRef = useRef(0)
-  const ttmlShownIdRef = useRef(-1)
+  // 字幕本文と文字スーパーは別のストリーム(2K は PID、4K は字幕アセット)で
+  // 届く。両方を同時に表示するため、stream index ごとに状態と描画先の
+  // レイヤー canvas を持ち、表示用 canvas に重ねて描く。
+  //
+  // 2K(ARIB STD-B24)字幕のストリームごとの描画。
+  const b24Ref = useRef<Map<number, B24Caption>>(new Map())
+  // 4K/8K(ARIB-TTML)字幕のストリームごとの状態。
+  const ttmlRef = useRef<Map<number, TtmlTrack>>(new Map())
   // DRCS(外字)グリフ表: コードポイント→SVGパス。字幕リソース(SVGフォント)を
   // 受信するたびに登録し、service 切替でクリアする。
   const glyphMapRef = useRef<Map<number, DrcsGlyph>>(new Map())
-  // いま canvas に出ている TTML。字幕本文より後から外字のグリフが届いたときや
-  // 字幕表示を OFF→ON したときに描き直すのに使う。
-  const shownTtmlRef = useRef<ShownTtml | null>(null)
   const serviceRef = useRef<Service | undefined>(undefined)
-  // TTML の解析(parseTtml)に使う。captionCallback(deps 空)から参照する。
+  // TTML の解析(parseTtml)に使う。captionCallback から参照する。
   const wasmModuleRef = useRef<WasmModule | undefined>(wasmModule)
   wasmModuleRef.current = wasmModule
+
+  // 全ストリームのレイヤーを表示用 canvas に合成する。
+  const compose = useCallback(() => {
+    const canvas = canvasRef.current
+    const context = canvas?.getContext('2d')
+    if (!canvas || !context) return
+    context.clearRect(0, 0, canvas.width, canvas.height)
+    const layers: Array<[number, HTMLCanvasElement]> = []
+    for (const [index, caption] of b24Ref.current) {
+      if (caption.visible) layers.push([index, caption.layer])
+    }
+    for (const [index, track] of ttmlRef.current) {
+      if (track.shown) layers.push([index, track.layer])
+    }
+    layers.sort((a, b) => a[0] - b[0])
+    for (const [, layer] of layers) {
+      if (layer.width === 0 || layer.height === 0) continue
+      context.drawImage(layer, 0, 0, canvas.width, canvas.height)
+    }
+  }, [canvasRef])
+
+  // TTML のレイヤーを描き直して合成する。
+  const paintTtml = useCallback(
+    (track: TtmlTrack) => {
+      const canvas = canvasRef.current
+      if (!canvas || !track.shown) return
+      const layer = track.layer
+      if (layer.width !== canvas.width) layer.width = canvas.width
+      if (layer.height !== canvas.height) layer.height = canvas.height
+      const context = layer.getContext('2d')
+      if (!context) return
+      renderTtml(context, layer, track.shown, glyphMapRef.current)
+      compose()
+    },
+    [canvasRef, compose]
+  )
+
+  // B24 の描画をすべて破棄する(4K 字幕への切替や番組切替)。
+  const destroyB24 = useCallback(() => {
+    for (const caption of b24Ref.current.values()) caption.destroy()
+    b24Ref.current.clear()
+  }, [])
+  // TTML の予約と表示状態をすべて破棄する。
+  const destroyTtml = useCallback(() => {
+    for (const track of ttmlRef.current.values()) {
+      for (const t of track.timers) clearTimeout(t)
+    }
+    ttmlRef.current.clear()
+  }, [])
 
   const captionCallback = useCallback(
     (
@@ -250,8 +319,6 @@ const Caption: React.FC<Props> = ({
     ) => {
       const canvas = canvasRef.current
       if (!canvas) return
-      const context = canvas.getContext('2d')
-      if (!context) return
 
       // 4K/8K MMT 字幕(TTML)は UTF-8 XML なので先頭が '<'(0x3C)。2K の B24 は
       // 該当しないため、先頭バイトで判別して TTML は専用レンダラで描画する。
@@ -265,10 +332,9 @@ const Caption: React.FC<Props> = ({
         }
         const wasm = wasmModuleRef.current
         if (!wasm) return
-        if (b24Ref.current) {
-          b24Ref.current.caption.destroy()
-          b24Ref.current = null
-          context.clearRect(0, 0, canvas.width, canvas.height)
+        if (b24Ref.current.size > 0) {
+          destroyB24()
+          compose()
         }
         try {
           // captionData は WASM の共有メモリ(SharedArrayBuffer)上のビューで、
@@ -284,9 +350,10 @@ const Caption: React.FC<Props> = ({
             // いる。表示中の字幕がいま届いたグリフを使っていれば描き直す。
             // TTML は同一内容が再送されないので、次の字幕を待つと外字が
             // 欠けたまま表示し終わってしまう。
-            const shown = shownTtmlRef.current
-            if (shown && ttmlUsesAnyCodepoint(shown.doc, added)) {
-              renderTtml(context, canvas, shown, glyphMapRef.current)
+            for (const track of ttmlRef.current.values()) {
+              if (track.shown && ttmlUsesAnyCodepoint(track.shown.doc, added)) {
+                paintTtml(track)
+              }
             }
             return
           }
@@ -298,17 +365,25 @@ const Caption: React.FC<Props> = ({
             console.warn('TTML rejected:', doc.error)
             return
           }
+
+          let track = ttmlRef.current.get(streamIndex)
+          if (!track) {
+            track = newTtmlTrack()
+            ttmlRef.current.set(streamIndex, track)
+          }
+          const tr = track
           const plane = ttmlPlaneSize(resolution)
           const now = ptsTime
-          ttmlSeqRef.current += 1
-          const id = ttmlSeqRef.current
+          tr.seq += 1
+          const id = tr.seq
           const show = (at: number) => {
-            // 既により新しい字幕が表示済みなら、この古い文書は描かない。
-            if (id < ttmlShownIdRef.current) return
-            ttmlShownIdRef.current = id
-            const shown = { doc, plane, at }
-            shownTtmlRef.current = shown
-            renderTtml(context, canvas, shown, glyphMapRef.current)
+            // このストリームで既により新しい字幕が表示済みなら、この古い
+            // 文書は描かない(後続の文書に置き換わった古い文書の予約が、
+            // 今の字幕を上書き・消去するのを防ぐ)。
+            if (id < tr.shownId) return
+            tr.shownId = id
+            tr.shown = { doc, plane, at }
+            paintTtml(tr)
           }
           if (!Number.isFinite(now)) {
             // 再生時刻が分からなければ届いた時点の状態を描く。
@@ -318,22 +393,23 @@ const Caption: React.FC<Props> = ({
 
           // 文書の時刻 0 を再生時刻に置く。reference_start_time があれば
           // それを起点にし(TMD=0010)、無ければ到着時の再生時刻に合わせる。
-          const prevBase = ttmlClockRef.current.base
+          // 時間軸はストリームごとに持つ(本文とスーパーで取り直し合わない)。
+          const prevBase = tr.clock.base
           const placement = placeTtml(
             doc,
             { tmd, referenceStartTime: pts, now, streamIndex },
-            ttmlClockRef.current
+            tr.clock
           )
-          ttmlClockRef.current = placement.clock
+          tr.clock = placement.clock
           if (placement.immediate) {
             show(0)
             return
           }
           if (prevBase !== null && placement.clock.base !== prevBase) {
-            // 時間軸を取り直した(番組境界・アセット乗り換え): 古い時間軸で
-            // 予約した表示を破棄する。
-            for (const t of ttmlTimersRef.current) clearTimeout(t)
-            ttmlTimersRef.current = []
+            // 時間軸を取り直した(番組境界): 古い時間軸で予約した表示を
+            // 破棄する。
+            for (const t of tr.timers) clearTimeout(t)
+            tr.timers = []
           }
 
           // 今の状態をすぐ(最初の字幕がまだ先ならその時刻に)描き、以後は
@@ -348,12 +424,10 @@ const Caption: React.FC<Props> = ({
           }
           for (const at of times) {
             const timer = setTimeout(() => {
-              ttmlTimersRef.current = ttmlTimersRef.current.filter(
-                t => t !== timer
-              )
+              tr.timers = tr.timers.filter(t => t !== timer)
               show(at)
             }, Math.min(Math.max((placement.base + at - now) * 1000, 0), 0x7fffffff))
-            ttmlTimersRef.current.push(timer)
+            tr.timers.push(timer)
           }
         } catch (e) {
           console.error('TTML render error', e)
@@ -363,17 +437,20 @@ const Caption: React.FC<Props> = ({
 
       const wasm = wasmModuleRef.current
       if (!wasm) return
-      if (b24Ref.current?.streamIndex !== streamIndex) {
-        b24Ref.current?.caption.destroy()
-        context.clearRect(0, 0, canvas.width, canvas.height)
-        b24Ref.current = {
-          streamIndex,
-          caption: new B24Caption(canvas, () => wasm.getAudioPlaybackTime())
-        }
+      // 字幕本文(tsreadex で PID 0x130)と文字スーパー(0x138)は別ストリーム。
+      // それぞれ独立に描き、表示用 canvas で重ねる。
+      let caption = b24Ref.current.get(streamIndex)
+      if (!caption) {
+        caption = new B24Caption(
+          canvas,
+          () => wasm.getAudioPlaybackTime(),
+          compose
+        )
+        b24Ref.current.set(streamIndex, caption)
       }
-      b24Ref.current.caption.feed(captionData.slice(), ptsTime)
+      caption.feed(captionData.slice(), ptsTime)
     },
-    [canvasRef]
+    [canvasRef, compose, paintTtml, destroyB24]
   )
 
   useEffect(() => {
@@ -388,18 +465,13 @@ const Caption: React.FC<Props> = ({
   }, [wasmModule, captionCallback, service])
 
   useEffect(() => {
-    // captionCallback(deps 空)から参照する現在 service を常に最新へ。
+    // captionCallback から参照する現在 service を常に最新へ。
     serviceRef.current = service
-    b24Ref.current?.caption.destroy()
-    b24Ref.current = null
-    // TTML 同期状態もリセットする。直近 TTML キャッシュも破棄し、切替後に
+    destroyB24()
+    // TTML 同期状態もリセットする。表示中の TTML も破棄し、切替後に
     // OFF→ON しても前番組(4K)の字幕が復活しないようにする。Canvas 未取得時
     // でもタイマーや外字マップが残留しないよう先にクリアする。
-    for (const t of ttmlTimersRef.current) clearTimeout(t)
-    ttmlTimersRef.current = []
-    ttmlClockRef.current = initialTtmlClock()
-    ttmlShownIdRef.current = -1
-    shownTtmlRef.current = null
+    destroyTtml()
     glyphMapRef.current.clear()
     // 番組切替(service 変化)に加え、resetToken 変化(ローカルファイル切替など
     // service が変わらない再生の開始)でも字幕をクリアする。service 未定義でも
@@ -409,34 +481,23 @@ const Caption: React.FC<Props> = ({
     const context = canvas.getContext('2d')
     if (!context) return
     context.clearRect(0, 0, canvas.width, canvas.height)
-  }, [canvasRef, service, resetToken, wasmModule])
+  }, [canvasRef, service, resetToken, wasmModule, destroyB24, destroyTtml])
 
   // アンマウント時にも遅延描画を残さない。
   useEffect(() => {
     return () => {
-      b24Ref.current?.caption.destroy()
-      b24Ref.current = null
-      for (const t of ttmlTimersRef.current) clearTimeout(t)
-      ttmlTimersRef.current = []
+      destroyB24()
+      destroyTtml()
     }
-  }, [])
+  }, [destroyB24, destroyTtml])
 
   // 字幕表示が OFF→ON になったら、表示中の TTML 字幕を即座に再描画する。TTML は
   // 同一内容が間引かれ再送されないため、これが無いと ON にしても次に内容が
   // 変わるまで何も表示されない。
   useEffect(() => {
     if (!show) return
-    if (!shownTtmlRef.current) return
-    if (!canvasRef.current) return
-    const context = canvasRef.current.getContext('2d')
-    if (!context) return
-    renderTtml(
-      context,
-      canvasRef.current,
-      shownTtmlRef.current,
-      glyphMapRef.current
-    )
-  }, [canvasRef, show])
+    for (const track of ttmlRef.current.values()) paintTtml(track)
+  }, [show, paintTtml])
 
   return (
     <canvas

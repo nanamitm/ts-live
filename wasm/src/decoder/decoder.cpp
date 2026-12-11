@@ -13,6 +13,7 @@
 #include <emscripten/heap.h>
 #include <emscripten/threading.h>
 #include <emscripten/val.h>
+#include <map>
 #include <mutex>
 #include <spdlog/spdlog.h>
 #include <string>
@@ -147,13 +148,17 @@ std::deque<CaptionData> captionDataQueue;
 std::mutex videoFrameMtx, audioFrameMtx, captionDataMtx;
 
 // 直前に送出した TTML 字幕。放送は同一内容を繰り返し送るため間引きに使う。
+// 字幕本文と文字スーパーは別の字幕アセット(別ストリーム)で交互に届くので、
+// ストリームごとに持つ(1 つだと交互に上書きされ、間引きが効かなくなる)。
 // リセット(サービス/ファイル切替)のたびに捨てる必要があるので、間引き処理の
 // 関数ローカル static ではなくここに置く。
+struct LastTtml {
+  std::string ttml;
+  int tmd = -1;
+  double referenceStartTime = NAN;
+};
 std::mutex ttmlMtx;
-std::string lastTtml;
-int lastTtmlStreamIndex = -1;
-int lastTtmlTmd = -1;
-double lastTtmlReferenceStartTime = NAN;
+std::map<int, LastTtml> lastTtmlByStream;
 std::atomic<bool> videoFrameFound{false};
 
 // 10bit→8bit 変換を専用スレッドに分離するための中間キュー。
@@ -725,10 +730,7 @@ void resetInternal() {
     // キャッシュを消すので、これを持ち越すと「同じ番組に戻ったとき、放送中の
     // TTML が直前と同一内容だと間引かれ、内容が変わるまで字幕が出ない」。
     std::lock_guard<std::mutex> lock(ttmlMtx);
-    lastTtml.clear();
-    lastTtmlStreamIndex = -1;
-    lastTtmlTmd = -1;
-    lastTtmlReferenceStartTime = NAN;
+    lastTtmlByStream.clear();
   }
   streamsReady = false;
   currentAudioSampleRate = 0;
@@ -1935,19 +1937,13 @@ void decoderThreadFunc(uint64_t resetSeq) {
     if (pktIsCaption) {
       bool pktIsTtml = pktCapStream->codecpar->codec_id == AV_CODEC_ID_TTML;
       if (captionStream != pktCapStream) {
-        // 同じ stream index に戻るケースも含め、アセット乗り換え後の最初の
-        // TTML は必ず JS へ届ける。
-        {
-          std::lock_guard<std::mutex> lock(ttmlMtx);
-          lastTtml.clear();
-          lastTtmlStreamIndex = -1;
-          lastTtmlTmd = -1;
-          lastTtmlReferenceStartTime = NAN;
-        }
+        // 字幕本文と文字スーパーが別ストリームで交互に届くと毎回ここを通る。
+        // 間引きの状態はストリームごとに持つので、ここでは捨てない。
         captionStream = pktCapStream;
         captionIsTtml = pktIsTtml;
-        spdlog::info("Caption stream -> index:{} codec:{}", pktCapStream->index,
-                     avcodec_get_name(pktCapStream->codecpar->codec_id));
+        spdlog::debug("Caption stream -> index:{} codec:{}",
+                      pktCapStream->index,
+                      avcodec_get_name(pktCapStream->codecpar->codec_id));
       }
       if (pktIsTtml) {
         // 4K/8K の ARIB-TTML 字幕。PTS を持たない(AV_NOPTS_VALUE)。表示時刻は
@@ -1976,17 +1972,19 @@ void decoderThreadFunc(uint64_t resetSeq) {
         bool changed = false;
         {
           std::lock_guard<std::mutex> lock(ttmlMtx);
-          // 同じ本文でも字幕アセットや基準時刻が変われば別の字幕として
-          // JS 側へ渡す(時間軸が変わっている)。
+          // 同じ本文でも TMD や基準時刻が変われば別の字幕として JS 側へ
+          // 渡す(時間軸が変わっている)。初めてのストリームは必ず渡す。
+          auto [it, inserted] =
+              lastTtmlByStream.try_emplace(pktCapStream->index);
+          LastTtml &last = it->second;
           bool sameReference = (std::isnan(referenceStartTime) &&
-                                std::isnan(lastTtmlReferenceStartTime)) ||
-                               referenceStartTime == lastTtmlReferenceStartTime;
-          if (ttml != lastTtml || pktCapStream->index != lastTtmlStreamIndex ||
-              tmd != lastTtmlTmd || !sameReference) {
-            lastTtml = ttml;
-            lastTtmlStreamIndex = pktCapStream->index;
-            lastTtmlTmd = tmd;
-            lastTtmlReferenceStartTime = referenceStartTime;
+                                std::isnan(last.referenceStartTime)) ||
+                               referenceStartTime == last.referenceStartTime;
+          if (inserted || ttml != last.ttml || tmd != last.tmd ||
+              !sameReference) {
+            last.ttml = ttml;
+            last.tmd = tmd;
+            last.referenceStartTime = referenceStartTime;
             changed = true;
           }
         }
@@ -2168,8 +2166,11 @@ void initDecoder() {
   servicefilter.SetProgramNumberOrIndex(-1);
   servicefilter.SetAudio1Mode(13);
   servicefilter.SetAudio2Mode(7);
+  // 字幕(component 0x30)と文字スーパー(0x38)を残し、それぞれ PID 0x130 /
+  // 0x138 に固定する(1=残す・無ければ補う、2=除去)。同じ字幕を別の画面
+  // サイズで送る 0x31/0x39 などは tsreadex が捨てる。
   servicefilter.SetCaptionMode(1);
-  servicefilter.SetSuperimposeMode(2);
+  servicefilter.SetSuperimposeMode(1);
 }
 
 SwrContext *swr = nullptr;
